@@ -26,12 +26,17 @@ app.use((err, req, res, next) => {
   return next(err);
 });
 
-// تهيئة Firebase Admin
+// تهيئة Firebase Admin بأمان
 if (process.env.FIREBASE_SERVICE_ACCOUNT) {
-  const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-  admin.initializeApp({
-    credential: admin.credential.cert(serviceAccount),
-  });
+  try {
+    const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount),
+    });
+  } catch (err) {
+    console.error('❌ Invalid FIREBASE_SERVICE_ACCOUNT JSON format!');
+    process.exit(1);
+  }
 } else {
   console.error('❌ FIREBASE_SERVICE_ACCOUNT environment variable is missing!');
   process.exit(1);
@@ -65,6 +70,10 @@ const REWARDS_CATALOG = Object.freeze({
   pubg660:        Object.freeze({ title: '660 PUBG Mobile UC', cost: 130000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: false }),
 });
 
+// محددات الطلبات:
+// 1) postbackLimiter لسيرفرات العروض
+// 2) preAuthIpLimiter مرن لحماية الشبكات المشتركة (CGNAT) ومراجعي Google
+// 3) userApiLimiter صارم لكل مستخدم موثّق عبر UID بعد التحقق من التوكن
 const postbackLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 240,
@@ -73,13 +82,25 @@ const postbackLimiter = rateLimit({
   message: 'Too many requests',
 });
 
-const apiLimiter = rateLimit({
+const preAuthIpLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 30,
+  max: 120,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, error: 'TOO_MANY_REQUESTS' },
 });
+
+const userApiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  keyGenerator: (req) => `uid:${req.uid}`,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, error: 'TOO_MANY_REQUESTS' },
+});
+
+const CONTROL_CHARS_REGEX = /[\x00-\x1F\x7F]+/g;
+const UNREPLACED_MACRO_REGEX = /^(\{\{?[a-zA-Z0-9_.-]+\}?\}|\[[a-zA-Z0-9_.-]+\]|%[a-zA-Z0-9_.-]+%)$/;
 
 // مقارنة آمنة زمنياً بدون تسريب طول كلمة السر
 function isValidSecret(provided, expected) {
@@ -118,9 +139,9 @@ function getNonMacroParam(req, ...keys) {
   const body = getSafeBody(req);
   for (const key of keys) {
     const fromQuery = getQueryString(query[key]);
-    if (fromQuery && !/^\{[a-zA-Z0-9_]+\}$/.test(fromQuery)) return fromQuery;
+    if (fromQuery && !UNREPLACED_MACRO_REGEX.test(fromQuery)) return fromQuery;
     const fromBody = getQueryString(body[key]);
-    if (fromBody && !/^\{[a-zA-Z0-9_]+\}$/.test(fromBody)) return fromBody;
+    if (fromBody && !UNREPLACED_MACRO_REGEX.test(fromBody)) return fromBody;
   }
   return '';
 }
@@ -160,6 +181,15 @@ function sanitizeDocId(value, maxLen = 120) {
 
 function sha256(value) {
   return crypto.createHash('sha256').update(String(value).trim().toLowerCase()).digest('hex');
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function getTodayUtcKey() {
@@ -323,6 +353,9 @@ async function verifyFirebaseToken(req, res, next) {
     return res.status(401).json({ success: false, error: 'MISSING_TOKEN' });
   }
   const idToken = authHeader.slice(7).trim();
+  if (!idToken) {
+    return res.status(401).json({ success: false, error: 'MISSING_TOKEN' });
+  }
   try {
     const decoded = await admin.auth().verifyIdToken(idToken, true);
     req.uid = decoded.uid;
@@ -352,6 +385,7 @@ app.get('/', (req, res) => {
   res.status(200).send('Game Rewards Secure Server is Running!');
 });
 
+// مسار خفيف جداً لـ cron-job.org (بدون أي قراءة من Firestore)
 app.get('/health', (req, res) => {
   res.status(200).send('OK');
 });
@@ -359,7 +393,9 @@ app.get('/health', (req, res) => {
 // ==========================================
 // 0. صفحات سياسة الخصوصية وحذف الحساب (Google Play)
 // ==========================================
-const SUPPORT_EMAIL = process.env.SUPPORT_EMAIL || 'support0gamerewards.top@gmail.com';
+const SUPPORT_EMAIL = escapeHtml(
+  (process.env.SUPPORT_EMAIL || 'support0gamerewards.top@gmail.com').trim()
+);
 const APP_NAME = 'Game Rewards';
 
 const LEGAL_PAGE_STYLE = `
@@ -526,6 +562,11 @@ async function flagPendingRedemptionsOnChargeback(uid, network, coinsDeducted, t
 
     const batch = db.batch();
     reqSnap.docs.forEach((doc) => {
+      // تحديث مستوى الخطر في الطلب نفسه ليظهر فوراً في لوحة الأدمن
+      batch.set(doc.ref, {
+        riskLevel: 'HIGH',
+      }, { merge: true });
+
       const auditRef = db.collection('redemption_audits').doc(doc.id);
       batch.set(auditRef, {
         riskLevel: 'HIGH',
@@ -588,30 +629,28 @@ async function processOfferPostback({
   const auditRef = userRef.collection('audit').doc('security');
 
   let processedReversal = false;
+  let ignoredReason = null;
 
   await db.runTransaction(async (t) => {
     const txDoc = await t.get(txRef);
     if (txDoc.exists) {
+      ignoredReason = 'DUPLICATE';
       console.log(`⚠️ Duplicate ${reversal ? 'reversal' : 'postback'} ignored: ${txId}`);
       return;
     }
 
     const userDoc = await t.get(userRef);
     if (!userDoc.exists) {
-      if (reversal) {
-        console.warn(`⚠️ Reversal received for deleted/missing user ${cleanUid}: ${txId}`);
-        return;
-      }
-      const err = new Error('User not found');
-      err.statusCode = 400;
-      throw err;
+      ignoredReason = 'USER_NOT_FOUND';
+      console.warn(`⚠️ ${reversal ? 'Reversal' : 'Postback'} ignored for missing/deleted user ${cleanUid}: ${txId}`);
+      return;
     }
 
     const userData = userDoc.data() || {};
     if (!reversal && userData.isBanned === true) {
-      const err = new Error('User is banned');
-      err.statusCode = 400;
-      throw err;
+      ignoredReason = 'USER_BANNED';
+      console.warn(`🚫 Postback credit skipped for banned user ${cleanUid}: ${txId}`);
+      return;
     }
 
     const auditDoc = await t.get(auditRef);
@@ -740,7 +779,7 @@ async function processOfferPostback({
     await flagPendingRedemptionsOnChargeback(cleanUid, network, coinsAbs, txId);
   }
 
-  return { reversal, coins: coinsAbs };
+  return { reversal, coins: coinsAbs, ignoredReason };
 }
 
 async function handleUpwallPostback(req, res) {
@@ -773,11 +812,13 @@ async function handleUpwallPostback(req, res) {
       userOfferIp,
     });
 
-    console.log(
-      result.reversal
-        ? `⚠️ UPWALL CHARGEBACK: User ${subId} deducted ${result.coins} coins.`
-        : `✅ UPWALL: User ${subId} credited with ${result.coins} coins.`
-    );
+    if (!result.ignoredReason) {
+      console.log(
+        result.reversal
+          ? `⚠️ UPWALL CHARGEBACK: User ${subId} deducted ${result.coins} coins.`
+          : `✅ UPWALL: User ${subId} credited with ${result.coins} coins.`
+      );
+    }
     return res.status(200).send('1');
   } catch (error) {
     console.error('❌ UPWALL Postback Error:', error.message);
@@ -816,11 +857,13 @@ async function handleAdmantumPostback(req, res) {
       userOfferIp,
     });
 
-    console.log(
-      result.reversal
-        ? `⚠️ AdMantum CHARGEBACK: User ${uid} deducted ${result.coins} coins.`
-        : `✅ AdMantum: User ${uid} credited with ${result.coins} coins.`
-    );
+    if (!result.ignoredReason) {
+      console.log(
+        result.reversal
+          ? `⚠️ AdMantum CHARGEBACK: User ${uid} deducted ${result.coins} coins.`
+          : `✅ AdMantum: User ${uid} credited with ${result.coins} coins.`
+      );
+    }
     return res.status(200).send('OK');
   } catch (error) {
     console.error('❌ AdMantum Postback Error:', error.message);
@@ -838,19 +881,23 @@ app.route('/admantum-postback')
   .post(postbackLimiter, handleAdmantumPostback);
 
 // ==========================================
-// 2. مسار لوحة المتصدرين الآمن (بدون تسريب بيانات خاصة)
+// 2. مسار لوحة المتصدرين الآمن (مع حماية ضد Cache Stampede)
 // ==========================================
 let leaderboardCache = null;
 let leaderboardCacheAt = 0;
+let leaderboardInFlight = null;
 const LEADERBOARD_CACHE_TTL_MS = 60 * 1000;
 
-app.get('/api/leaderboard', apiLimiter, verifyFirebaseToken, async (req, res) => {
-  try {
-    const now = Date.now();
-    if (leaderboardCache && (now - leaderboardCacheAt) < LEADERBOARD_CACHE_TTL_MS) {
-      return res.status(200).json({ success: true, leaderboard: leaderboardCache });
-    }
+async function fetchLeaderboardCached() {
+  const now = Date.now();
+  if (leaderboardCache && (now - leaderboardCacheAt) < LEADERBOARD_CACHE_TTL_MS) {
+    return leaderboardCache;
+  }
+  if (leaderboardInFlight) {
+    return leaderboardInFlight;
+  }
 
+  leaderboardInFlight = (async () => {
     const snap = await db
       .collection('users')
       .where('isBanned', '==', false)
@@ -863,652 +910,752 @@ app.get('/api/leaderboard', apiLimiter, verifyFirebaseToken, async (req, res) =>
       return {
         rank: idx + 1,
         username: String(data.username || 'Player').slice(0, 30),
-        coins: Number(data.coins || 0),
+        coins: Math.max(0, Number(data.coins || 0)),
       };
     });
 
     leaderboardCache = list;
-    leaderboardCacheAt = now;
-    return res.status(200).json({ success: true, leaderboard: list });
-  } catch (err) {
-    if (err && err.code === 9) {
-      console.error('❌ Firestore Composite Index missing for /api/leaderboard (isBanned ASC, coins DESC). Create it via Firebase Console link in error:', err.message);
-    } else {
-      console.error('❌ /api/leaderboard Error:', err);
-    }
-    return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
+    leaderboardCacheAt = Date.now();
+    return list;
+  })();
+
+  try {
+    return await leaderboardInFlight;
+  } finally {
+    leaderboardInFlight = null;
   }
-});
+}
+
+app.get(
+  '/api/leaderboard',
+  preAuthIpLimiter,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
+    try {
+      const list = await fetchLeaderboardCached();
+      return res.status(200).json({ success: true, leaderboard: list });
+    } catch (err) {
+      if (err && err.code === 9) {
+        console.error('❌ Firestore Composite Index missing for /api/leaderboard (isBanned ASC, coins DESC). Create it via Firebase Console link in error:', err.message);
+      } else {
+        console.error('❌ /api/leaderboard Error:', err);
+      }
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
+    }
+  }
+);
 
 // ==========================================
 // 3. مسارات التطبيق المحمية (Server-Side + Ledger + IP Audit)
 // ==========================================
 
 // 🎬 مكافأة الفيديوهات (كل 4 دقائق • 18 عملة • حد أقصى يومي لحماية AdMob)
-app.post('/api/claim-ad', apiLimiter, verifyAppCheck, verifyFirebaseToken, async (req, res) => {
-  try {
-    const uid = req.uid;
-    const clientIp = getClientIp(req);
-    const today = getTodayUtcKey();
-    const userRef = db.collection('users').doc(uid);
-    const adRef = userRef.collection('activity').doc('ads');
-    const auditRef = userRef.collection('audit').doc('security');
+app.post(
+  '/api/claim-ad',
+  preAuthIpLimiter,
+  verifyAppCheck,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
+    try {
+      const uid = req.uid;
+      const clientIp = getClientIp(req);
+      const today = getTodayUtcKey();
+      const userRef = db.collection('users').doc(uid);
+      const adRef = userRef.collection('activity').doc('ads');
+      const auditRef = userRef.collection('audit').doc('security');
 
-    const result = await db.runTransaction(async (t) => {
-      const userDoc = await t.get(userRef);
-      if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
-      if (userDoc.data()?.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
+      const result = await db.runTransaction(async (t) => {
+        const userDoc = await t.get(userRef);
+        if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
+        if (userDoc.data()?.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
 
-      const adDoc = await t.get(adRef);
-      const adData = adDoc.exists ? (adDoc.data() || {}) : {};
+        const adDoc = await t.get(adRef);
+        const adData = adDoc.exists ? (adDoc.data() || {}) : {};
 
-      const prevCount = adData.ads_date === today ? Number(adData.ads_watched || 0) : 0;
-      if (prevCount >= MAX_DAILY_ADS) {
-        throw {
-          status: 429,
-          message: 'DAILY_LIMIT_REACHED',
-          remainingSeconds: getSecondsUntilUtcMidnight(),
-        };
-      }
-
-      if (adData.last_ad_time && typeof adData.last_ad_time.toMillis === 'function') {
-        const elapsedMs = Date.now() - adData.last_ad_time.toMillis();
-        if (elapsedMs < AD_COOLDOWN_MS) {
-          const remainingSeconds = Math.ceil((AD_COOLDOWN_MS - elapsedMs) / 1000);
-          throw { status: 429, message: 'COOLDOWN', remainingSeconds };
+        const prevCount = adData.ads_date === today ? Number(adData.ads_watched || 0) : 0;
+        if (prevCount >= MAX_DAILY_ADS) {
+          throw {
+            status: 429,
+            message: 'DAILY_LIMIT_REACHED',
+            remainingSeconds: getSecondsUntilUtcMidnight(),
+          };
         }
+
+        if (adData.last_ad_time && typeof adData.last_ad_time.toMillis === 'function') {
+          const elapsedMs = Date.now() - adData.last_ad_time.toMillis();
+          if (elapsedMs < AD_COOLDOWN_MS) {
+            const remainingSeconds = Math.ceil((AD_COOLDOWN_MS - elapsedMs) / 1000);
+            throw { status: 429, message: 'COOLDOWN', remainingSeconds };
+          }
+        }
+
+        const auditDoc = await t.get(auditRef);
+        const auditResult = buildAuditUpdate(
+          auditDoc.exists ? auditDoc.data() : {},
+          { sourceKey: 'ad', earnedCoins: AD_REWARD_COINS, ip: clientIp }
+        );
+
+        const newAdsWatched = prevCount + 1;
+
+        t.update(userRef, {
+          coins: admin.firestore.FieldValue.increment(AD_REWARD_COINS),
+          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        t.set(adRef, {
+          ads_watched: newAdsWatched,
+          ads_date: today,
+          last_ad_time: admin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+
+        t.set(auditRef, auditResult.update, { merge: true });
+        writeLedgerEntry(t, userRef, {
+          type: 'ad',
+          amount: AD_REWARD_COINS,
+          source: 'AdMob',
+          ip: clientIp,
+          meta: { dailyCount: newAdsWatched, date: today },
+        });
+
+        return { adsWatched: newAdsWatched, reward: AD_REWARD_COINS };
+      });
+
+      return res.status(200).json({ success: true, ...result });
+    } catch (err) {
+      if (err && err.status) {
+        return res.status(err.status).json({
+          success: false,
+          error: err.message,
+          remainingSeconds: err.remainingSeconds || 0,
+        });
       }
-
-      const auditDoc = await t.get(auditRef);
-      const auditResult = buildAuditUpdate(
-        auditDoc.exists ? auditDoc.data() : {},
-        { sourceKey: 'ad', earnedCoins: AD_REWARD_COINS, ip: clientIp }
-      );
-
-      const newAdsWatched = prevCount + 1;
-
-      t.update(userRef, {
-        coins: admin.firestore.FieldValue.increment(AD_REWARD_COINS),
-        lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      t.set(adRef, {
-        ads_watched: newAdsWatched,
-        ads_date: today,
-        last_ad_time: admin.firestore.FieldValue.serverTimestamp(),
-      }, { merge: true });
-
-      t.set(auditRef, auditResult.update, { merge: true });
-      writeLedgerEntry(t, userRef, {
-        type: 'ad',
-        amount: AD_REWARD_COINS,
-        source: 'AdMob',
-        ip: clientIp,
-        meta: { dailyCount: newAdsWatched, date: today },
-      });
-
-      return { adsWatched: newAdsWatched, reward: AD_REWARD_COINS };
-    });
-
-    return res.status(200).json({ success: true, ...result });
-  } catch (err) {
-    if (err && err.status) {
-      return res.status(err.status).json({
-        success: false,
-        error: err.message,
-        remainingSeconds: err.remainingSeconds || 0,
-      });
+      console.error('❌ /api/claim-ad Error:', err);
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
     }
-    console.error('❌ /api/claim-ad Error:', err);
-    return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
   }
-});
+);
 
 // 🎡 عجلة الحظ اليومية (كل 24 ساعة • اختيار الجائزة على السيرفر)
-app.post('/api/spin-wheel', apiLimiter, verifyAppCheck, verifyFirebaseToken, async (req, res) => {
-  try {
-    const uid = req.uid;
-    const clientIp = getClientIp(req);
-    const userRef = db.collection('users').doc(uid);
-    const wheelRef = userRef.collection('activity').doc('wheel');
-    const auditRef = userRef.collection('audit').doc('security');
+app.post(
+  '/api/spin-wheel',
+  preAuthIpLimiter,
+  verifyAppCheck,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
+    try {
+      const uid = req.uid;
+      const clientIp = getClientIp(req);
+      const userRef = db.collection('users').doc(uid);
+      const wheelRef = userRef.collection('activity').doc('wheel');
+      const auditRef = userRef.collection('audit').doc('security');
 
-    const result = await db.runTransaction(async (t) => {
-      const userDoc = await t.get(userRef);
-      if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
-      if (userDoc.data()?.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
+      const result = await db.runTransaction(async (t) => {
+        const userDoc = await t.get(userRef);
+        if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
+        if (userDoc.data()?.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
 
-      const wheelDoc = await t.get(wheelRef);
-      const wheelData = wheelDoc.exists ? (wheelDoc.data() || {}) : {};
+        const wheelDoc = await t.get(wheelRef);
+        const wheelData = wheelDoc.exists ? (wheelDoc.data() || {}) : {};
 
-      if (wheelData.last_daily_spin_time && typeof wheelData.last_daily_spin_time.toMillis === 'function') {
-        const elapsedMs = Date.now() - wheelData.last_daily_spin_time.toMillis();
-        if (elapsedMs < DAILY_COOLDOWN_MS) {
-          const remainingSeconds = Math.ceil((DAILY_COOLDOWN_MS - elapsedMs) / 1000);
-          throw { status: 429, message: 'COOLDOWN', remainingSeconds };
+        if (wheelData.last_daily_spin_time && typeof wheelData.last_daily_spin_time.toMillis === 'function') {
+          const elapsedMs = Date.now() - wheelData.last_daily_spin_time.toMillis();
+          if (elapsedMs < DAILY_COOLDOWN_MS) {
+            const remainingSeconds = Math.ceil((DAILY_COOLDOWN_MS - elapsedMs) / 1000);
+            throw { status: 429, message: 'COOLDOWN', remainingSeconds };
+          }
         }
+
+        const prizeIndex = pickWeightedIndex(WHEEL_WEIGHTS);
+        const reward = WHEEL_PRIZES[prizeIndex];
+
+        const auditDoc = await t.get(auditRef);
+        const auditResult = buildAuditUpdate(
+          auditDoc.exists ? auditDoc.data() : {},
+          { sourceKey: 'wheel', earnedCoins: reward, ip: clientIp }
+        );
+
+        t.update(userRef, {
+          coins: admin.firestore.FieldValue.increment(reward),
+          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        t.set(wheelRef, {
+          last_daily_spin_time: admin.firestore.FieldValue.serverTimestamp(),
+          last_reward: reward,
+        }, { merge: true });
+
+        t.set(auditRef, auditResult.update, { merge: true });
+        writeLedgerEntry(t, userRef, {
+          type: 'wheel',
+          amount: reward,
+          source: 'LuckyWheel',
+          ip: clientIp,
+        });
+
+        return { prizeIndex, reward };
+      });
+
+      return res.status(200).json({ success: true, ...result });
+    } catch (err) {
+      if (err && err.status) {
+        return res.status(err.status).json({
+          success: false,
+          error: err.message,
+          remainingSeconds: err.remainingSeconds || 0,
+        });
       }
-
-      const prizeIndex = pickWeightedIndex(WHEEL_WEIGHTS);
-      const reward = WHEEL_PRIZES[prizeIndex];
-
-      const auditDoc = await t.get(auditRef);
-      const auditResult = buildAuditUpdate(
-        auditDoc.exists ? auditDoc.data() : {},
-        { sourceKey: 'wheel', earnedCoins: reward, ip: clientIp }
-      );
-
-      t.update(userRef, {
-        coins: admin.firestore.FieldValue.increment(reward),
-        lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      t.set(wheelRef, {
-        last_daily_spin_time: admin.firestore.FieldValue.serverTimestamp(),
-        last_reward: reward,
-      }, { merge: true });
-
-      t.set(auditRef, auditResult.update, { merge: true });
-      writeLedgerEntry(t, userRef, {
-        type: 'wheel',
-        amount: reward,
-        source: 'LuckyWheel',
-        ip: clientIp,
-      });
-
-      return { prizeIndex, reward };
-    });
-
-    return res.status(200).json({ success: true, ...result });
-  } catch (err) {
-    if (err && err.status) {
-      return res.status(err.status).json({
-        success: false,
-        error: err.message,
-        remainingSeconds: err.remainingSeconds || 0,
-      });
+      console.error('❌ /api/spin-wheel Error:', err);
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
     }
-    console.error('❌ /api/spin-wheel Error:', err);
-    return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
   }
-});
+);
 
 // 🎫 بطاقة الحظ اليومية (كل 24 ساعة • اختيار الجائزة على السيرفر)
-app.post('/api/scratch-card', apiLimiter, verifyAppCheck, verifyFirebaseToken, async (req, res) => {
-  try {
-    const uid = req.uid;
-    const clientIp = getClientIp(req);
-    const userRef = db.collection('users').doc(uid);
-    const scratchRef = userRef.collection('activity').doc('scratch');
-    const auditRef = userRef.collection('audit').doc('security');
+app.post(
+  '/api/scratch-card',
+  preAuthIpLimiter,
+  verifyAppCheck,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
+    try {
+      const uid = req.uid;
+      const clientIp = getClientIp(req);
+      const userRef = db.collection('users').doc(uid);
+      const scratchRef = userRef.collection('activity').doc('scratch');
+      const auditRef = userRef.collection('audit').doc('security');
 
-    const result = await db.runTransaction(async (t) => {
-      const userDoc = await t.get(userRef);
-      if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
-      if (userDoc.data()?.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
+      const result = await db.runTransaction(async (t) => {
+        const userDoc = await t.get(userRef);
+        if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
+        if (userDoc.data()?.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
 
-      const scratchDoc = await t.get(scratchRef);
-      const scratchData = scratchDoc.exists ? (scratchDoc.data() || {}) : {};
+        const scratchDoc = await t.get(scratchRef);
+        const scratchData = scratchDoc.exists ? (scratchDoc.data() || {}) : {};
 
-      if (scratchData.last_daily_scratch_time && typeof scratchData.last_daily_scratch_time.toMillis === 'function') {
-        const elapsedMs = Date.now() - scratchData.last_daily_scratch_time.toMillis();
-        if (elapsedMs < DAILY_COOLDOWN_MS) {
-          const remainingSeconds = Math.ceil((DAILY_COOLDOWN_MS - elapsedMs) / 1000);
-          throw { status: 429, message: 'COOLDOWN', remainingSeconds };
+        if (scratchData.last_daily_scratch_time && typeof scratchData.last_daily_scratch_time.toMillis === 'function') {
+          const elapsedMs = Date.now() - scratchData.last_daily_scratch_time.toMillis();
+          if (elapsedMs < DAILY_COOLDOWN_MS) {
+            const remainingSeconds = Math.ceil((DAILY_COOLDOWN_MS - elapsedMs) / 1000);
+            throw { status: 429, message: 'COOLDOWN', remainingSeconds };
+          }
         }
+
+        const prizeIndex = pickWeightedIndex(SCRATCH_WEIGHTS);
+        const reward = SCRATCH_PRIZES[prizeIndex];
+
+        const auditDoc = await t.get(auditRef);
+        const auditResult = buildAuditUpdate(
+          auditDoc.exists ? auditDoc.data() : {},
+          { sourceKey: 'scratch', earnedCoins: reward, ip: clientIp }
+        );
+
+        t.update(userRef, {
+          coins: admin.firestore.FieldValue.increment(reward),
+          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        t.set(scratchRef, {
+          last_daily_scratch_time: admin.firestore.FieldValue.serverTimestamp(),
+          last_reward: reward,
+        }, { merge: true });
+
+        t.set(auditRef, auditResult.update, { merge: true });
+        writeLedgerEntry(t, userRef, {
+          type: 'scratch',
+          amount: reward,
+          source: 'LuckyCard',
+          ip: clientIp,
+        });
+
+        return { reward };
+      });
+
+      return res.status(200).json({ success: true, ...result });
+    } catch (err) {
+      if (err && err.status) {
+        return res.status(err.status).json({
+          success: false,
+          error: err.message,
+          remainingSeconds: err.remainingSeconds || 0,
+        });
       }
-
-      const prizeIndex = pickWeightedIndex(SCRATCH_WEIGHTS);
-      const reward = SCRATCH_PRIZES[prizeIndex];
-
-      const auditDoc = await t.get(auditRef);
-      const auditResult = buildAuditUpdate(
-        auditDoc.exists ? auditDoc.data() : {},
-        { sourceKey: 'scratch', earnedCoins: reward, ip: clientIp }
-      );
-
-      t.update(userRef, {
-        coins: admin.firestore.FieldValue.increment(reward),
-        lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      t.set(scratchRef, {
-        last_daily_scratch_time: admin.firestore.FieldValue.serverTimestamp(),
-        last_reward: reward,
-      }, { merge: true });
-
-      t.set(auditRef, auditResult.update, { merge: true });
-      writeLedgerEntry(t, userRef, {
-        type: 'scratch',
-        amount: reward,
-        source: 'LuckyCard',
-        ip: clientIp,
-      });
-
-      return { reward };
-    });
-
-    return res.status(200).json({ success: true, ...result });
-  } catch (err) {
-    if (err && err.status) {
-      return res.status(err.status).json({
-        success: false,
-        error: err.message,
-        remainingSeconds: err.remainingSeconds || 0,
-      });
+      console.error('❌ /api/scratch-card Error:', err);
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
     }
-    console.error('❌ /api/scratch-card Error:', err);
-    return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
   }
-});
+);
 
 // 🏆 تحديات الألعاب (الدخول اليومي + إتمام 5 عروض)
-app.post('/api/claim-challenge', apiLimiter, verifyAppCheck, verifyFirebaseToken, async (req, res) => {
-  try {
-    const uid = req.uid;
-    const clientIp = getClientIp(req);
-    const body = getSafeBody(req);
-    const type = String(body.type || '').trim();
-    const today = getTodayUtcKey();
+app.post(
+  '/api/claim-challenge',
+  preAuthIpLimiter,
+  verifyAppCheck,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
+    try {
+      const uid = req.uid;
+      const clientIp = getClientIp(req);
+      const body = getSafeBody(req);
+      const type = String(body.type || '').trim();
+      const today = getTodayUtcKey();
 
-    if (!['daily_login', 'five_offers'].includes(type)) {
-      return res.status(400).json({ success: false, error: 'INVALID_CHALLENGE' });
-    }
-
-    const userRef = db.collection('users').doc(uid);
-    const challengeRef = userRef.collection('activity').doc('challenges');
-    const auditRef = userRef.collection('audit').doc('security');
-
-    const result = await db.runTransaction(async (t) => {
-      const userDoc = await t.get(userRef);
-      if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
-      if (userDoc.data()?.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
-
-      const chDoc = await t.get(challengeRef);
-      const chData = chDoc.exists ? (chDoc.data() || {}) : {};
-
-      let reward = 0;
-      const updates = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
-
-      if (type === 'daily_login') {
-        if (chData.last_login_date === today) {
-          throw { status: 400, message: 'ALREADY_CLAIMED' };
-        }
-        reward = 5;
-        updates.last_login_date = today;
-      } else if (type === 'five_offers') {
-        if (chData.five_offers_claimed === true) {
-          throw { status: 400, message: 'ALREADY_CLAIMED' };
-        }
-        if (Number(chData.monlix_count || 0) < 5) {
-          throw { status: 400, message: 'NOT_ELIGIBLE' };
-        }
-        reward = 300;
-        updates.five_offers_claimed = true;
+      if (!['daily_login', 'five_offers'].includes(type)) {
+        return res.status(400).json({ success: false, error: 'INVALID_CHALLENGE' });
       }
 
-      const auditDoc = await t.get(auditRef);
-      const auditResult = buildAuditUpdate(
-        auditDoc.exists ? auditDoc.data() : {},
-        { sourceKey: 'challenge', earnedCoins: reward, ip: clientIp }
-      );
+      const userRef = db.collection('users').doc(uid);
+      const challengeRef = userRef.collection('activity').doc('challenges');
+      const auditRef = userRef.collection('audit').doc('security');
 
-      t.update(userRef, {
-        coins: admin.firestore.FieldValue.increment(reward),
-        lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+      const result = await db.runTransaction(async (t) => {
+        const userDoc = await t.get(userRef);
+        if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
+        if (userDoc.data()?.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
+
+        const chDoc = await t.get(challengeRef);
+        const chData = chDoc.exists ? (chDoc.data() || {}) : {};
+
+        let reward = 0;
+        const updates = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+
+        if (type === 'daily_login') {
+          if (chData.last_login_date === today) {
+            throw { status: 400, message: 'ALREADY_CLAIMED' };
+          }
+          reward = 5;
+          updates.last_login_date = today;
+        } else if (type === 'five_offers') {
+          if (chData.five_offers_claimed === true) {
+            throw { status: 400, message: 'ALREADY_CLAIMED' };
+          }
+          if (Number(chData.monlix_count || 0) < 5) {
+            throw { status: 400, message: 'NOT_ELIGIBLE' };
+          }
+          reward = 300;
+          updates.five_offers_claimed = true;
+        }
+
+        const auditDoc = await t.get(auditRef);
+        const auditResult = buildAuditUpdate(
+          auditDoc.exists ? auditDoc.data() : {},
+          { sourceKey: 'challenge', earnedCoins: reward, ip: clientIp }
+        );
+
+        t.update(userRef, {
+          coins: admin.firestore.FieldValue.increment(reward),
+          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        t.set(challengeRef, updates, { merge: true });
+        t.set(auditRef, auditResult.update, { merge: true });
+        writeLedgerEntry(t, userRef, {
+          type: `challenge_${type}`,
+          amount: reward,
+          source: 'GamingChallenge',
+          ip: clientIp,
+        });
+
+        return { reward };
       });
 
-      t.set(challengeRef, updates, { merge: true });
-      t.set(auditRef, auditResult.update, { merge: true });
-      writeLedgerEntry(t, userRef, {
-        type: `challenge_${type}`,
-        amount: reward,
-        source: 'GamingChallenge',
-        ip: clientIp,
-      });
-
-      return { reward };
-    });
-
-    return res.status(200).json({ success: true, ...result });
-  } catch (err) {
-    if (err && err.status) {
-      return res.status(err.status).json({ success: false, error: err.message });
+      return res.status(200).json({ success: true, ...result });
+    } catch (err) {
+      if (err && err.status) {
+        return res.status(err.status).json({ success: false, error: err.message });
+      }
+      console.error('❌ /api/claim-challenge Error:', err);
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
     }
-    console.error('❌ /api/claim-challenge Error:', err);
-    return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
   }
-});
+);
 
 // 🤝 تطبيق كود الإحالة (محمي ضد تكرار حذف الحساب بـ uid + email + deviceId)
-app.post('/api/apply-referral', apiLimiter, verifyAppCheck, verifyFirebaseToken, async (req, res) => {
-  try {
-    const uid = req.uid;
-    const clientIp = getClientIp(req);
-    const body = getSafeBody(req);
-    const inputCode = String(body.code || '').trim().toUpperCase();
-    if (!inputCode || inputCode.length < 4 || inputCode.length > 32) {
-      return res.status(400).json({ success: false, error: 'INVALID_CODE' });
-    }
-
-    const userRef = db.collection('users').doc(uid);
-    const userAuditRef = userRef.collection('audit').doc('security');
-    const uidClaimRef = db.collection('referral_claims').doc(`uid_${sanitizeDocId(uid, 128)}`);
-    const emailClaimRef = req.userEmail
-      ? db.collection('referral_claims').doc(`email_${sha256(req.userEmail)}`)
-      : null;
-
-    await db.runTransaction(async (t) => {
-      const userDoc = await t.get(userRef);
-      if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
-
-      const userData = userDoc.data() || {};
-      if (userData.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
-      if (userData.hasUsedReferral === true) throw { status: 400, message: 'ALREADY_USED' };
-      if (userData.referralCode === inputCode) throw { status: 400, message: 'SELF_REFERRAL' };
-
-      const uidClaimDoc = await t.get(uidClaimRef);
-      if (uidClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
-
-      if (emailClaimRef) {
-        const emailClaimDoc = await t.get(emailClaimRef);
-        if (emailClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
+app.post(
+  '/api/apply-referral',
+  preAuthIpLimiter,
+  verifyAppCheck,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
+    try {
+      const uid = req.uid;
+      const clientIp = getClientIp(req);
+      const body = getSafeBody(req);
+      const inputCode = String(body.code || '').trim().toUpperCase();
+      if (!/^[A-Z0-9_-]{4,32}$/.test(inputCode)) {
+        return res.status(400).json({ success: false, error: 'INVALID_CODE' });
       }
 
-      const rawDeviceId = String(userData.deviceId || '').trim();
-      const deviceClaimRef =
-        rawDeviceId && rawDeviceId !== 'unknown_device'
-          ? db.collection('referral_claims').doc(`dev_${sha256(rawDeviceId)}`)
-          : null;
+      const userRef = db.collection('users').doc(uid);
+      const userAuditRef = userRef.collection('audit').doc('security');
+      const uidClaimRef = db.collection('referral_claims').doc(`uid_${sanitizeDocId(uid, 128)}`);
+      const emailClaimRef = req.userEmail
+        ? db.collection('referral_claims').doc(`email_${sha256(req.userEmail)}`)
+        : null;
 
-      if (deviceClaimRef) {
-        const deviceClaimDoc = await t.get(deviceClaimRef);
-        if (deviceClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
+      await db.runTransaction(async (t) => {
+        const userDoc = await t.get(userRef);
+        if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
+
+        const userData = userDoc.data() || {};
+        if (userData.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
+        if (userData.hasUsedReferral === true) throw { status: 400, message: 'ALREADY_USED' };
+        if (userData.referralCode === inputCode) throw { status: 400, message: 'SELF_REFERRAL' };
+
+        const uidClaimDoc = await t.get(uidClaimRef);
+        if (uidClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
+
+        if (emailClaimRef) {
+          const emailClaimDoc = await t.get(emailClaimRef);
+          if (emailClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
+        }
+
+        const rawDeviceId = String(userData.deviceId || '').trim();
+        const deviceClaimRef =
+          rawDeviceId && rawDeviceId !== 'unknown_device'
+            ? db.collection('referral_claims').doc(`dev_${sha256(rawDeviceId)}`)
+            : null;
+
+        if (deviceClaimRef) {
+          const deviceClaimDoc = await t.get(deviceClaimRef);
+          if (deviceClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
+        }
+
+        const refQuery = db.collection('users').where('referralCode', '==', inputCode).limit(1);
+        const refSnap = await t.get(refQuery);
+        if (refSnap.empty) throw { status: 404, message: 'CODE_NOT_FOUND' };
+
+        const referrerDoc = refSnap.docs[0];
+        if (referrerDoc.id === uid) throw { status: 400, message: 'SELF_REFERRAL' };
+        if (referrerDoc.data()?.isBanned === true) throw { status: 400, message: 'INVALID_CODE' };
+
+        const referrerAuditRef = referrerDoc.ref.collection('audit').doc('security');
+        const [userAuditDoc, referrerAuditDoc] = await Promise.all([
+          t.get(userAuditRef),
+          t.get(referrerAuditRef),
+        ]);
+
+        const userAuditResult = buildAuditUpdate(
+          userAuditDoc.exists ? userAuditDoc.data() : {},
+          { sourceKey: 'referral', earnedCoins: 100, ip: clientIp }
+        );
+        const referrerAuditResult = buildAuditUpdate(
+          referrerAuditDoc.exists ? referrerAuditDoc.data() : {},
+          { sourceKey: 'referral', earnedCoins: 50, ip: null }
+        );
+
+        const claimMeta = {
+          uid,
+          referrerUid: referrerDoc.id,
+          code: inputCode,
+          ip: clientIp,
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+
+        t.set(uidClaimRef, claimMeta);
+        if (emailClaimRef) t.set(emailClaimRef, claimMeta);
+        if (deviceClaimRef) t.set(deviceClaimRef, claimMeta);
+
+        t.update(userRef, {
+          coins: admin.firestore.FieldValue.increment(100),
+          hasUsedReferral: true,
+          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        t.update(referrerDoc.ref, {
+          coins: admin.firestore.FieldValue.increment(50),
+          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        t.set(userAuditRef, userAuditResult.update, { merge: true });
+        t.set(referrerAuditRef, referrerAuditResult.update, { merge: true });
+
+        writeLedgerEntry(t, userRef, {
+          type: 'referral_bonus',
+          amount: 100,
+          source: 'Referral',
+          ip: clientIp,
+          meta: { referrerUid: referrerDoc.id, code: inputCode },
+        });
+        writeLedgerEntry(t, referrerDoc.ref, {
+          type: 'referral_reward',
+          amount: 50,
+          source: 'Referral',
+          ip: clientIp,
+          meta: { referredUid: uid, code: inputCode },
+        });
+      });
+
+      return res.status(200).json({ success: true, reward: 100 });
+    } catch (err) {
+      if (err && err.status) {
+        return res.status(err.status).json({ success: false, error: err.message });
       }
-
-      const refQuery = db.collection('users').where('referralCode', '==', inputCode).limit(1);
-      const refSnap = await t.get(refQuery);
-      if (refSnap.empty) throw { status: 404, message: 'CODE_NOT_FOUND' };
-
-      const referrerDoc = refSnap.docs[0];
-      if (referrerDoc.id === uid) throw { status: 400, message: 'SELF_REFERRAL' };
-      if (referrerDoc.data()?.isBanned === true) throw { status: 400, message: 'INVALID_CODE' };
-
-      const referrerAuditRef = referrerDoc.ref.collection('audit').doc('security');
-      const [userAuditDoc, referrerAuditDoc] = await Promise.all([
-        t.get(userAuditRef),
-        t.get(referrerAuditRef),
-      ]);
-
-      const userAuditResult = buildAuditUpdate(
-        userAuditDoc.exists ? userAuditDoc.data() : {},
-        { sourceKey: 'referral', earnedCoins: 100, ip: clientIp }
-      );
-      const referrerAuditResult = buildAuditUpdate(
-        referrerAuditDoc.exists ? referrerAuditDoc.data() : {},
-        { sourceKey: 'referral', earnedCoins: 50, ip: null }
-      );
-
-      const claimMeta = {
-        uid,
-        referrerUid: referrerDoc.id,
-        code: inputCode,
-        ip: clientIp,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      };
-
-      t.set(uidClaimRef, claimMeta);
-      if (emailClaimRef) t.set(emailClaimRef, claimMeta);
-      if (deviceClaimRef) t.set(deviceClaimRef, claimMeta);
-
-      t.update(userRef, {
-        coins: admin.firestore.FieldValue.increment(100),
-        hasUsedReferral: true,
-        lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      t.update(referrerDoc.ref, {
-        coins: admin.firestore.FieldValue.increment(50),
-        lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      t.set(userAuditRef, userAuditResult.update, { merge: true });
-      t.set(referrerAuditRef, referrerAuditResult.update, { merge: true });
-
-      writeLedgerEntry(t, userRef, {
-        type: 'referral_bonus',
-        amount: 100,
-        source: 'Referral',
-        ip: clientIp,
-        meta: { referrerUid: referrerDoc.id, code: inputCode },
-      });
-      writeLedgerEntry(t, referrerDoc.ref, {
-        type: 'referral_reward',
-        amount: 50,
-        source: 'Referral',
-        ip: clientIp,
-        meta: { referredUid: uid, code: inputCode },
-      });
-    });
-
-    return res.status(200).json({ success: true, reward: 100 });
-  } catch (err) {
-    if (err && err.status) {
-      return res.status(err.status).json({ success: false, error: err.message });
+      console.error('❌ /api/apply-referral Error:', err);
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
     }
-    console.error('❌ /api/apply-referral Error:', err);
-    return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
   }
-});
+);
 
 // 💳 سحب الجوائز عبر السيرفر + إنشاء تقرير تدقيق فوري في redemption_audits/{requestId}
-app.post('/api/redeem', apiLimiter, verifyAppCheck, verifyFirebaseToken, async (req, res) => {
-  try {
-    const uid = req.uid;
-    const clientIp = getClientIp(req);
-    const body = getSafeBody(req);
-    const rewardId = String(body.rewardId || '').trim();
-    const accountInfo = String(body.accountInfo || '')
-      .replace(/[\r\n\t]+/g, ' ')
-      .trim()
-      .slice(0, 200);
-
-    if (!Object.prototype.hasOwnProperty.call(REWARDS_CATALOG, rewardId)) {
-      return res.status(400).json({ success: false, error: 'INVALID_REWARD' });
-    }
-    const reward = REWARDS_CATALOG[rewardId];
-
-    if (accountInfo.length < 4) {
-      return res.status(400).json({ success: false, error: 'INVALID_ACCOUNT_INFO' });
-    }
-    if (reward.requiresEmail && !isValidEmail(accountInfo)) {
-      return res.status(400).json({ success: false, error: 'INVALID_EMAIL' });
-    }
-
-    // فحص سريع قبل المعاملة لاكتشاف استخدام نفس PayPal/Player ID في حساب آخر
-    const sharedAccountUsers = [];
+app.post(
+  '/api/redeem',
+  preAuthIpLimiter,
+  verifyAppCheck,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
     try {
-      const sameAccSnap = await db
-        .collection('redemption_requests')
-        .where('accountInfo', '==', accountInfo)
-        .limit(5)
-        .get();
-      sameAccSnap.docs.forEach((doc) => {
-        const otherUid = doc.data()?.userId;
-        if (otherUid && otherUid !== uid && !sharedAccountUsers.includes(otherUid)) {
-          sharedAccountUsers.push(otherUid);
-        }
-      });
-    } catch (_) {}
+      const uid = req.uid;
+      const clientIp = getClientIp(req);
+      const body = getSafeBody(req);
+      const rewardId = String(body.rewardId || '').trim();
 
-    const requestId = `REQ-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-    const userRef = db.collection('users').doc(uid);
-    const auditRef = userRef.collection('audit').doc('security');
-    const reqRef = db.collection('redemption_requests').doc(requestId);
-    const redemptionAuditRef = db.collection('redemption_audits').doc(requestId);
+      if (!Object.prototype.hasOwnProperty.call(REWARDS_CATALOG, rewardId)) {
+        return res.status(400).json({ success: false, error: 'INVALID_REWARD' });
+      }
+      const reward = REWARDS_CATALOG[rewardId];
 
-    // فحص تعدد الحسابات على نفس deviceId
-    let sameDeviceUsersCount = 1;
-    try {
-      const preUserDoc = await userRef.get();
-      const rawDevId = String(preUserDoc.data()?.deviceId || '').trim();
-      if (rawDevId && rawDevId !== 'unknown_device') {
-        const sameDevSnap = await db
-          .collection('users')
-          .where('deviceId', '==', rawDevId)
+      let accountInfo = String(body.accountInfo || '')
+        .replace(CONTROL_CHARS_REGEX, ' ')
+        .trim()
+        .slice(0, 200);
+
+      if (reward.requiresEmail) {
+        accountInfo = accountInfo.toLowerCase();
+      }
+
+      if (accountInfo.length < 4) {
+        return res.status(400).json({ success: false, error: 'INVALID_ACCOUNT_INFO' });
+      }
+      if (reward.requiresEmail && !isValidEmail(accountInfo)) {
+        return res.status(400).json({ success: false, error: 'INVALID_EMAIL' });
+      }
+
+      const normalizedAccountKey = accountInfo.toLowerCase();
+
+      // فحص سريع قبل المعاملة لاكتشاف استخدام نفس PayPal/Player ID في حساب آخر
+      const sharedAccountUsers = [];
+      try {
+        const sameAccSnap = await db
+          .collection('redemption_requests')
+          .where('accountInfoNormalized', '==', normalizedAccountKey)
           .limit(5)
           .get();
-        sameDeviceUsersCount = sameDevSnap.size;
-      }
-    } catch (_) {}
+        sameAccSnap.docs.forEach((doc) => {
+          const otherUid = doc.data()?.userId;
+          if (otherUid && otherUid !== uid && !sharedAccountUsers.includes(otherUid)) {
+            sharedAccountUsers.push(otherUid);
+          }
+        });
 
-    await db.runTransaction(async (t) => {
-      const userDoc = await t.get(userRef);
-      if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
+        // توافق مع الطلبات القديمة قبل إضافة accountInfoNormalized
+        if (sharedAccountUsers.length === 0) {
+          const legacyAccSnap = await db
+            .collection('redemption_requests')
+            .where('accountInfo', '==', accountInfo)
+            .limit(5)
+            .get();
+          legacyAccSnap.docs.forEach((doc) => {
+            const otherUid = doc.data()?.userId;
+            if (otherUid && otherUid !== uid && !sharedAccountUsers.includes(otherUid)) {
+              sharedAccountUsers.push(otherUid);
+            }
+          });
+        }
+      } catch (_) {}
 
-      const userData = userDoc.data() || {};
-      if (userData.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
+      const requestId = `REQ-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const userRef = db.collection('users').doc(uid);
+      const auditRef = userRef.collection('audit').doc('security');
+      const reqRef = db.collection('redemption_requests').doc(requestId);
+      const redemptionAuditRef = db.collection('redemption_audits').doc(requestId);
 
-      const serverCoins = Number(userData.coins || 0);
-      if (!Number.isFinite(serverCoins) || serverCoins < reward.cost) {
-        throw { status: 400, message: 'INSUFFICIENT_COINS' };
-      }
+      // فحص تعدد الحسابات على نفس deviceId
+      let sameDeviceUsersCount = 1;
+      try {
+        const preUserDoc = await userRef.get();
+        const rawDevId = String(preUserDoc.data()?.deviceId || '').trim();
+        if (rawDevId && rawDevId !== 'unknown_device') {
+          const sameDevSnap = await db
+            .collection('users')
+            .where('deviceId', '==', rawDevId)
+            .limit(5)
+            .get();
+          sameDeviceUsersCount = sameDevSnap.size;
+        }
+      } catch (_) {}
 
-      const auditDoc = await t.get(auditRef);
-      const auditResult = buildAuditUpdate(
-        auditDoc.exists ? auditDoc.data() : {},
-        { sourceKey: null, redeemedCoins: reward.cost, ip: clientIp }
-      );
+      await db.runTransaction(async (t) => {
+        const userDoc = await t.get(userRef);
+        if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
 
-      // تقييم مستوى المخاطرة التلقائي لتسهيل المراجعة اليدوية قبل التسليم
-      const riskFlags = new Set(auditResult.flags);
-      if (sharedAccountUsers.length > 0) riskFlags.add('SHARED_PAYOUT_ACCOUNT');
-      if (sameDeviceUsersCount > 1) riskFlags.add('MULTI_ACCOUNT_DEVICE');
+        const userData = userDoc.data() || {};
+        if (userData.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
 
-      const netEarned = Math.max(0, auditResult.totalEarned - auditResult.chargebackCoins);
-      if (auditResult.totalEarned > 0 && auditResult.totalRedeemed > netEarned + 100) {
-        riskFlags.add('BALANCE_MISMATCH');
-      }
+        const serverCoins = Number(userData.coins || 0);
+        if (!Number.isFinite(serverCoins) || serverCoins < reward.cost) {
+          throw { status: 400, message: 'INSUFFICIENT_COINS' };
+        }
 
-      const flagList = Array.from(riskFlags);
-      let riskLevel = 'LOW';
-      if (
-        flagList.includes('HAS_CHARGEBACK') ||
-        flagList.includes('SHARED_PAYOUT_ACCOUNT') ||
-        flagList.includes('MULTI_ACCOUNT_DEVICE') ||
-        flagList.includes('BALANCE_MISMATCH')
-      ) {
-        riskLevel = 'HIGH';
-      } else if (flagList.length > 0) {
-        riskLevel = 'MEDIUM';
-      }
+        const auditDoc = await t.get(auditRef);
+        const auditResult = buildAuditUpdate(
+          auditDoc.exists ? auditDoc.data() : {},
+          { sourceKey: null, redeemedCoins: reward.cost, ip: clientIp }
+        );
 
-      t.update(userRef, {
-        coins: serverCoins - reward.cost,
-        lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        // تقييم مستوى المخاطرة التلقائي لتسهيل المراجعة اليدوية قبل التسليم
+        const riskFlags = new Set(auditResult.flags);
+        if (sharedAccountUsers.length > 0) riskFlags.add('SHARED_PAYOUT_ACCOUNT');
+        if (sameDeviceUsersCount > 1) riskFlags.add('MULTI_ACCOUNT_DEVICE');
+
+        const netEarned = Math.max(0, auditResult.totalEarned - auditResult.chargebackCoins);
+        if (auditResult.totalEarned > 0 && auditResult.totalRedeemed > netEarned + 100) {
+          riskFlags.add('BALANCE_MISMATCH');
+        }
+
+        const flagList = Array.from(riskFlags);
+        let riskLevel = 'LOW';
+        if (
+          flagList.includes('HAS_CHARGEBACK') ||
+          flagList.includes('SHARED_PAYOUT_ACCOUNT') ||
+          flagList.includes('MULTI_ACCOUNT_DEVICE') ||
+          flagList.includes('BALANCE_MISMATCH')
+        ) {
+          riskLevel = 'HIGH';
+        } else if (flagList.length > 0) {
+          riskLevel = 'MEDIUM';
+        }
+
+        t.update(userRef, {
+          coins: serverCoins - reward.cost,
+          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        t.set(reqRef, {
+          userId: uid,
+          userEmail: req.userEmail || 'Unknown',
+          rewardId,
+          title: reward.title,
+          category: reward.category,
+          imageUrl: reward.imageUrl,
+          cost: reward.cost,
+          accountInfo,
+          accountInfoNormalized: normalizedAccountKey,
+          riskLevel,
+          status: 'pending',
+          redemptionCode: 'Pending',
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        t.set(auditRef, auditResult.update, { merge: true });
+        writeLedgerEntry(t, userRef, {
+          type: 'redeem',
+          amount: -reward.cost,
+          source: rewardId,
+          ip: clientIp,
+          meta: { requestId, accountInfo },
+        });
+
+        // تقرير التدقيق الجاهز للإدارة بنفس رقم الطلب
+        t.set(redemptionAuditRef, {
+          requestId,
+          userId: uid,
+          userEmail: req.userEmail || 'Unknown',
+          deviceId: String(userData.deviceId || 'unknown_device'),
+          rewardId,
+          cost: reward.cost,
+          accountInfo,
+          requestIp: clientIp,
+          riskLevel,
+          riskFlags: flagList,
+          sharedAccountUsers,
+          sameDeviceUsersCount,
+          uniqueIpCount: auditResult.uniqueIpCount,
+          ipChangeCount: auditResult.ipChangeCount,
+          totalEarnedTracked: auditResult.totalEarned,
+          totalRedeemedTracked: auditResult.totalRedeemed,
+          chargebackCount: auditResult.chargebackCount,
+          chargebackCoins: auditResult.chargebackCoins,
+          unrecoveredChargebackDebt: auditResult.unrecoveredChargebackDebt,
+          earnedBreakdown: auditResult.earnedBreakdown,
+          balanceBeforeRedeem: serverCoins,
+          balanceAfterRedeem: serverCoins - reward.cost,
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        });
       });
 
-      t.set(reqRef, {
-        userId: uid,
-        userEmail: req.userEmail || 'Unknown',
-        rewardId,
-        title: reward.title,
-        category: reward.category,
-        imageUrl: reward.imageUrl,
-        cost: reward.cost,
-        accountInfo,
-        status: 'pending',
-        redemptionCode: 'Pending',
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-
-      t.set(auditRef, auditResult.update, { merge: true });
-      writeLedgerEntry(t, userRef, {
-        type: 'redeem',
-        amount: -reward.cost,
-        source: rewardId,
-        ip: clientIp,
-        meta: { requestId, accountInfo },
-      });
-
-      // تقرير التدقيق الجاهز للإدارة بنفس رقم الطلب
-      t.set(redemptionAuditRef, {
-        requestId,
-        userId: uid,
-        userEmail: req.userEmail || 'Unknown',
-        deviceId: String(userData.deviceId || 'unknown_device'),
-        rewardId,
-        cost: reward.cost,
-        accountInfo,
-        requestIp: clientIp,
-        riskLevel,
-        riskFlags: flagList,
-        sharedAccountUsers,
-        sameDeviceUsersCount,
-        uniqueIpCount: auditResult.uniqueIpCount,
-        ipChangeCount: auditResult.ipChangeCount,
-        totalEarnedTracked: auditResult.totalEarned,
-        totalRedeemedTracked: auditResult.totalRedeemed,
-        chargebackCount: auditResult.chargebackCount,
-        chargebackCoins: auditResult.chargebackCoins,
-        unrecoveredChargebackDebt: auditResult.unrecoveredChargebackDebt,
-        earnedBreakdown: auditResult.earnedBreakdown,
-        balanceBeforeRedeem: serverCoins,
-        balanceAfterRedeem: serverCoins - reward.cost,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-      });
-    });
-
-    return res.status(200).json({ success: true, requestId });
-  } catch (err) {
-    if (err && err.status) {
-      return res.status(err.status).json({ success: false, error: err.message });
+      return res.status(200).json({ success: true, requestId });
+    } catch (err) {
+      if (err && err.status) {
+        return res.status(err.status).json({ success: false, error: err.message });
+      }
+      console.error('❌ /api/redeem Error:', err);
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
     }
-    console.error('❌ /api/redeem Error:', err);
-    return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
   }
-});
+);
 
 // 🗑️ حذف الحساب بالكامل من السيرفر (متوافق مع سياسة Google Play بدون عرقلة App Check)
-app.post('/api/delete-account', apiLimiter, verifyFirebaseToken, async (req, res) => {
-  try {
-    const uid = req.uid;
-    const userRef = db.collection('users').doc(uid);
-    const userDoc = await userRef.get();
-
-    if (userDoc.exists && userDoc.data()?.isBanned === true) {
-      return res.status(403).json({ success: false, error: 'USER_BANNED' });
-    }
-
-    // 1. حذف المجموعات الفرعية للمستخدم (activity + ledger + audit) ثم ملف المستخدم
-    await deleteCollectionInChunks(userRef.collection('activity'));
-    await deleteCollectionInChunks(userRef.collection('ledger'));
-    await deleteCollectionInChunks(userRef.collection('audit'));
-    await userRef.delete();
-
-    // 2. حذف تذاكر الدعم الفني ورسائلها المرتبطة بالمستخدم
-    const ticketsSnap = await db.collection('support_tickets').where('userId', '==', uid).get();
-    for (const ticketDoc of ticketsSnap.docs) {
-      await deleteCollectionInChunks(ticketDoc.ref.collection('messages'));
-      await ticketDoc.ref.delete();
-    }
-
-    // 3. حذف حساب Firebase Auth نهائياً
+app.post(
+  '/api/delete-account',
+  preAuthIpLimiter,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
     try {
-      await admin.auth().deleteUser(uid);
-    } catch (authErr) {
-      if (authErr?.code !== 'auth/user-not-found') throw authErr;
+      const uid = req.uid;
+      const userRef = db.collection('users').doc(uid);
+      const userDoc = await userRef.get();
+
+      if (userDoc.exists && userDoc.data()?.isBanned === true) {
+        return res.status(403).json({ success: false, error: 'USER_BANNED' });
+      }
+
+      // 1. حذف المجموعات الفرعية للمستخدم (activity + ledger + audit) ثم ملف المستخدم
+      await deleteCollectionInChunks(userRef.collection('activity'));
+      await deleteCollectionInChunks(userRef.collection('ledger'));
+      await deleteCollectionInChunks(userRef.collection('audit'));
+      await userRef.delete();
+
+      // 2. حذف تذاكر الدعم الفني ورسائلها على دفعات لحماية الذاكرة
+      while (true) {
+        const ticketsSnap = await db
+          .collection('support_tickets')
+          .where('userId', '==', uid)
+          .limit(50)
+          .get();
+        if (ticketsSnap.empty) break;
+
+        for (const ticketDoc of ticketsSnap.docs) {
+          await deleteCollectionInChunks(ticketDoc.ref.collection('messages'));
+          await ticketDoc.ref.delete();
+        }
+        if (ticketsSnap.size < 50) break;
+      }
+
+      // 3. حذف حساب Firebase Auth نهائياً
+      try {
+        await admin.auth().deleteUser(uid);
+      } catch (authErr) {
+        if (authErr?.code !== 'auth/user-not-found') throw authErr;
+      }
+
+      leaderboardCache = null;
+
+      console.log(`🗑️ Account permanently deleted: ${uid}`);
+      return res.status(200).json({ success: true });
+    } catch (err) {
+      console.error('❌ /api/delete-account Error:', err);
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
     }
-
-    leaderboardCache = null;
-
-    console.log(`🗑️ Account permanently deleted: ${uid}`);
-    return res.status(200).json({ success: true });
-  } catch (err) {
-    console.error('❌ /api/delete-account Error:', err);
-    return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
   }
-});
+);
 
 // معالج أخطاء عام لمنع تسريب أي stack trace من السيرفر
 app.use((err, req, res, next) => {
@@ -1517,6 +1664,22 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
+
+// إغلاق نظيف للسيرفر حتى لا تنقطع معاملات Postback أو السحب أثناء إعادة النشر على Render
+function gracefulShutdown(signal) {
+  console.log(`🛑 Received ${signal}, closing HTTP server gracefully...`);
+  server.close(() => {
+    console.log('✅ HTTP server closed cleanly.');
+    process.exit(0);
+  });
+  setTimeout(() => {
+    console.error('⚠️ Forced shutdown after timeout.');
+    process.exit(1);
+  }, 15000).unref();
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
