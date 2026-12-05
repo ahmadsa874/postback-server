@@ -46,7 +46,7 @@ const db = admin.firestore();
 
 const MAX_SINGLE_REWARD = 500000;
 const MIN_OFFER_COINS_FOR_CHALLENGE = 20;      // حد أدنى لقيمة العرض ليُحتسب في تحدي الـ 5 عروض
-const AD_REWARD_COINS = 18;
+const AD_REWARD_COINS = 13;
 const AD_COOLDOWN_MS = 4 * 60 * 1000;          // 4 دقائق بتوقيت السيرفر
 const MAX_DAILY_ADS = 40;                      // حد يومي لحماية حساب AdMob من النقرات المفرطة
 const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 ساعة للعجلة والبطاقة
