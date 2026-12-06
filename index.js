@@ -65,15 +65,22 @@ const WHEEL_WEIGHTS = [5000, 3500, 1200, 150, 80, 50, 18, 2];
 const SCRATCH_PRIZES = [5, 10, 20, 50, 100, 250];
 const SCRATCH_WEIGHTS = [400, 300, 150, 100, 40, 10];
 
-// كتالوج الجوائز الرسمي على السيرفر (مجمّد ومعزول لمنع تزوير الأسعار أو Prototype Lookup)
+// كتالوج الجوائز الرسمي على السيرفر (مجمّد ومعزول — جميع الجوائز تُسلّم كأكواد رقمية أو عبر البريد)
 const REWARDS_CATALOG = Object.freeze({
+  google_play_10: Object.freeze({ title: 'Google Play $10', cost: 130000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: true }),
   google_play_20: Object.freeze({ title: 'Google Play $20', cost: 250000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: true }),
   amazon_20:      Object.freeze({ title: 'Amazon $20', cost: 250000, category: 'Amazon', imageUrl: 'assets/images/amazon.png', requiresEmail: true }),
   paypal_10:      Object.freeze({ title: 'PayPal $10', cost: 130000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
-  ff110:          Object.freeze({ title: '110 Free Fire Diamonds', cost: 13000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: false }),
-  pubg60:         Object.freeze({ title: '60 PUBG Mobile UC', cost: 13000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: false }),
-  pubg325:        Object.freeze({ title: '325 PUBG Mobile UC', cost: 65000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: false }),
-  pubg660:        Object.freeze({ title: '660 PUBG Mobile UC', cost: 130000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: false }),
+  paypal_15:      Object.freeze({ title: 'PayPal $15', cost: 195000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
+  paypal_20:      Object.freeze({ title: 'PayPal $20', cost: 250000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
+  paypal_30:      Object.freeze({ title: 'PayPal $30', cost: 375000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
+  ff110:          Object.freeze({ title: '110 Free Fire Diamonds', cost: 13000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: true }),
+  ff220:          Object.freeze({ title: '220 Free Fire Diamonds', cost: 26000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: true }),
+  ff310:          Object.freeze({ title: '310 Free Fire Diamonds', cost: 39000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: true }),
+  ff520:          Object.freeze({ title: '520 Free Fire Diamonds', cost: 65000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: true }),
+  pubg60:         Object.freeze({ title: '60 PUBG Mobile UC', cost: 13000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: true }),
+  pubg325:        Object.freeze({ title: '325 PUBG Mobile UC', cost: 65000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: true }),
+  pubg660:        Object.freeze({ title: '660 PUBG Mobile UC', cost: 130000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: true }),
 });
 
 // محددات الطلبات:
@@ -490,7 +497,7 @@ app.get('/privacy-policy', (req, res) => {
       <li><strong>Account Information:</strong> Email address, username, and unique user ID (UID) created through Firebase Authentication / Google Sign-In.</li>
       <li><strong>Device, IP Address, Approximate Location &amp; Anti-Fraud Information:</strong> App-scoped Device ID, IP address and approximate IP-based region/location, basic security signals (such as VPN, proxy, or root/jailbreak detection), and Google Play Integrity / App Check verification tokens strictly to prevent fraud and multi-account abuse.</li>
       <li><strong>Activity &amp; Rewards Data:</strong> Virtual coin balance, transaction history, daily check-ins, rewarded video progress, completed offerwall transactions, referral codes, and leaderboard ranking.</li>
-      <li><strong>Redemption &amp; Support Details:</strong> Information you voluntarily submit when redeeming digital rewards (such as game Player IDs or delivery email) or opening in-app support tickets.</li>
+      <li><strong>Redemption &amp; Support Details:</strong> Information you voluntarily submit when redeeming digital rewards (such as your delivery email address) or opening in-app support tickets.</li>
       <li><strong>Advertising &amp; Diagnostics Data:</strong> Advertising ID (AAID), crash logs, and ad interaction diagnostics collected by our advertising and offerwall partners.</li>
     </ul>
 
@@ -1634,7 +1641,7 @@ app.post(
 
       const normalizedAccountKey = accountInfo.toLowerCase();
 
-      // فحص سريع قبل المعاملة لاكتشاف استخدام نفس PayPal/Player ID في حساب آخر
+      // فحص سريع قبل المعاملة لاكتشاف استخدام نفس البريد الإلكتروني في حساب آخر
       const sharedAccountUsers = [];
       try {
         const sameAccSnap = await db
