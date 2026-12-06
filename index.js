@@ -65,22 +65,22 @@ const WHEEL_WEIGHTS = [5000, 3500, 1200, 150, 80, 50, 18, 2];
 const SCRATCH_PRIZES = [5, 10, 20, 50, 100, 250];
 const SCRATCH_WEIGHTS = [400, 300, 150, 100, 40, 10];
 
-// كتالوج الجوائز الرسمي على السيرفر (مجمّد ومعزول — جميع الجوائز تُسلّم كأكواد رقمية أو عبر البريد)
+// كتالوج الجوائز الرسمي على السيرفر (مجمّد ومعزول — الأكواد تُسلّم مباشرةً داخل المخزون في التطبيق، وPayPal فقط يتطلب بريداً)
 const REWARDS_CATALOG = Object.freeze({
-  google_play_10: Object.freeze({ title: 'Google Play $10', cost: 130000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: true }),
-  google_play_20: Object.freeze({ title: 'Google Play $20', cost: 250000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: true }),
-  amazon_20:      Object.freeze({ title: 'Amazon $20', cost: 250000, category: 'Amazon', imageUrl: 'assets/images/amazon.png', requiresEmail: true }),
+  google_play_10: Object.freeze({ title: 'Google Play $10', cost: 130000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: false }),
+  google_play_20: Object.freeze({ title: 'Google Play $20', cost: 250000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: false }),
+  amazon_20:      Object.freeze({ title: 'Amazon $20', cost: 250000, category: 'Amazon', imageUrl: 'assets/images/amazon.png', requiresEmail: false }),
   paypal_10:      Object.freeze({ title: 'PayPal $10', cost: 130000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
   paypal_15:      Object.freeze({ title: 'PayPal $15', cost: 195000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
   paypal_20:      Object.freeze({ title: 'PayPal $20', cost: 250000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
   paypal_30:      Object.freeze({ title: 'PayPal $30', cost: 375000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
-  ff110:          Object.freeze({ title: '110 Free Fire Diamonds', cost: 13000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: true }),
-  ff220:          Object.freeze({ title: '220 Free Fire Diamonds', cost: 26000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: true }),
-  ff310:          Object.freeze({ title: '310 Free Fire Diamonds', cost: 39000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: true }),
-  ff520:          Object.freeze({ title: '520 Free Fire Diamonds', cost: 65000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: true }),
-  pubg60:         Object.freeze({ title: '60 PUBG Mobile UC', cost: 13000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: true }),
-  pubg325:        Object.freeze({ title: '325 PUBG Mobile UC', cost: 65000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: true }),
-  pubg660:        Object.freeze({ title: '660 PUBG Mobile UC', cost: 130000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: true }),
+  ff110:          Object.freeze({ title: '110 Free Fire Diamonds', cost: 13000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: false }),
+  ff220:          Object.freeze({ title: '220 Free Fire Diamonds', cost: 26000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: false }),
+  ff310:          Object.freeze({ title: '310 Free Fire Diamonds', cost: 39000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: false }),
+  ff520:          Object.freeze({ title: '520 Free Fire Diamonds', cost: 65000, category: 'Free Fire', imageUrl: 'assets/images/freefire.jpg', requiresEmail: false }),
+  pubg60:         Object.freeze({ title: '60 PUBG Mobile UC', cost: 13000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: false }),
+  pubg325:        Object.freeze({ title: '325 PUBG Mobile UC', cost: 65000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: false }),
+  pubg660:        Object.freeze({ title: '660 PUBG Mobile UC', cost: 130000, category: 'PUBG Mobile', imageUrl: 'assets/images/pubg.jpg', requiresEmail: false }),
 });
 
 // محددات الطلبات:
@@ -497,7 +497,7 @@ app.get('/privacy-policy', (req, res) => {
       <li><strong>Account Information:</strong> Email address, username, and unique user ID (UID) created through Firebase Authentication / Google Sign-In.</li>
       <li><strong>Device, IP Address, Approximate Location &amp; Anti-Fraud Information:</strong> App-scoped Device ID, IP address and approximate IP-based region/location, basic security signals (such as VPN, proxy, or root/jailbreak detection), and Google Play Integrity / App Check verification tokens strictly to prevent fraud and multi-account abuse.</li>
       <li><strong>Activity &amp; Rewards Data:</strong> Virtual coin balance, transaction history, daily check-ins, rewarded video progress, completed offerwall transactions, referral codes, and leaderboard ranking.</li>
-      <li><strong>Redemption &amp; Support Details:</strong> Information you voluntarily submit when redeeming digital rewards (such as your delivery email address) or opening in-app support tickets.</li>
+      <li><strong>Redemption &amp; Support Details:</strong> Digital reward codes are delivered directly inside your in-app Inventory; for PayPal rewards, we collect the PayPal email you voluntarily submit, as well as details provided in in-app support tickets.</li>
       <li><strong>Advertising &amp; Diagnostics Data:</strong> Advertising ID (AAID), crash logs, and ad interaction diagnostics collected by our advertising and offerwall partners.</li>
     </ul>
 
@@ -627,7 +627,6 @@ async function flagPendingRedemptionsOnChargeback(uid, network, coinsDeducted, t
 
     const batch = db.batch();
     reqSnap.docs.forEach((doc) => {
-      // تحديث مستوى الخطر في الطلب نفسه ليظهر فوراً في لوحة الأدمن
       batch.set(doc.ref, {
         riskLevel: 'HIGH',
       }, { merge: true });
@@ -683,7 +682,6 @@ async function processOfferPostback({
 
   const safeUid = sanitizeDocId(cleanUid, 128);
   const safeOfferId = sanitizeDocId(cleanOfferId, 120);
-  // فصل معرّف الإلغاء (REV_) حتى لا يتعارض مع معرّف الإضافة الأصلي ويمنع تكرار الخصم
   const txId = reversal
     ? `REV_${network}_${safeOfferId}_${safeUid}`
     : `${network}_${safeOfferId}_${safeUid}`;
@@ -792,7 +790,6 @@ async function processOfferPostback({
       return;
     }
 
-    // حالة الإضافة الطبيعية
     const auditResult = buildAuditUpdate(
       auditDoc.exists ? auditDoc.data() : {},
       { sourceKey: 'offer', earnedCoins: coinsAbs, ip: validUserIp }
@@ -822,7 +819,6 @@ async function processOfferPostback({
       createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
 
-    // احتساب العرض ضمن تحدي الـ 5 عروض فقط إذا كانت قيمته 20 عملة فأكثر
     if (coinsAbs >= MIN_OFFER_COINS_FOR_CHALLENGE) {
       t.set(challengeRef, {
         monlix_count: admin.firestore.FieldValue.increment(1),
@@ -960,7 +956,6 @@ async function handleMooffersPostback(req, res) {
       return res.status(403).json({ success: false, error: 'INVALID_SIGNATURE' });
     }
 
-    // التحقق من app_id إن وُجد في الطلب
     const expectedAppId = (process.env.MOOFFERS_APP_ID || 'app_4adb8b4733805def').trim();
     const providedAppId = getNonMacroParam(req, 'app_id');
     if (providedAppId && expectedAppId && providedAppId !== expectedAppId) {
@@ -976,7 +971,6 @@ async function handleMooffersPostback(req, res) {
       getNonMacroParam(req, 'is_test').toLowerCase() === 'true' ||
       getNonMacroParam(req, 'traffic_mode').toLowerCase() === 'test';
 
-    // يدعم كلاً من صيغة Survey (conversion_id) وصيغة Offer (conversion_no / network_tx_id / callback_id)
     const conversionId =
       getNonMacroParam(
         req,
@@ -1012,12 +1006,10 @@ async function handleMooffersPostback(req, res) {
       statusVal === 'reversed' ||
       isReversalPostback(req, numericReward);
 
-    // منع صرف العملات للطلبات المعلّقة قبل اعتمادها
     if (!reversal && ['pending', 'hold', 'processing'].includes(statusVal)) {
       return res.status(200).json({ success: true, ignored: 'PENDING_STATUS' });
     }
 
-    // تجاهل أحداث الاستبعاد (screenout) التي لا تمنح عملات مع إرجاع 200 لإيقاف إعادة المحاولة
     if (!reversal && (eventType === 'screenout' || statusVal === 'screened_out')) {
       if (!Number.isFinite(numericReward) || numericReward <= 0) {
         return res.status(200).json({ success: true, ignored: 'SCREENOUT_NO_REWARD' });
@@ -1027,7 +1019,6 @@ async function handleMooffersPostback(req, res) {
     let finalAmount = Number.isFinite(numericReward) ? Math.abs(numericReward) : 0;
     const targetTxId = reversal && refId ? refId : conversionId;
 
-    // في حالة الإلغاء (reversal) بدون قيمة reward مرفقة، استرجاع قيمة المعاملة الأصلية من Firestore
     if (reversal && finalAmount <= 0 && targetTxId && isValidUid(uid)) {
       const origDocId = `Mooffers_${sanitizeDocId(targetTxId, 120)}_${sanitizeDocId(uid, 128)}`;
       const origSnap = await db.collection('completed_offers').doc(origDocId).get();
@@ -1623,54 +1614,53 @@ app.post(
       }
       const reward = REWARDS_CATALOG[rewardId];
 
-      let accountInfo = String(body.accountInfo || '')
-        .replace(CONTROL_CHARS_REGEX, ' ')
-        .trim()
-        .slice(0, 200);
+      let accountInfo = 'In-App Inventory';
+      let normalizedAccountKey = '';
 
       if (reward.requiresEmail) {
-        accountInfo = accountInfo.toLowerCase();
+        accountInfo = String(body.accountInfo || '')
+          .replace(CONTROL_CHARS_REGEX, ' ')
+          .trim()
+          .toLowerCase()
+          .slice(0, 200);
+
+        if (accountInfo.length < 4 || !isValidEmail(accountInfo)) {
+          return res.status(400).json({ success: false, error: 'INVALID_EMAIL' });
+        }
+        normalizedAccountKey = accountInfo;
       }
 
-      if (accountInfo.length < 4) {
-        return res.status(400).json({ success: false, error: 'INVALID_ACCOUNT_INFO' });
-      }
-      if (reward.requiresEmail && !isValidEmail(accountInfo)) {
-        return res.status(400).json({ success: false, error: 'INVALID_EMAIL' });
-      }
-
-      const normalizedAccountKey = accountInfo.toLowerCase();
-
-      // فحص سريع قبل المعاملة لاكتشاف استخدام نفس البريد الإلكتروني في حساب آخر
+      // فحص الحساب المشترك فقط لـ PayPal (حتى لا يُعطى إنذار كاذب لأكواد المخزون)
       const sharedAccountUsers = [];
-      try {
-        const sameAccSnap = await db
-          .collection('redemption_requests')
-          .where('accountInfoNormalized', '==', normalizedAccountKey)
-          .limit(5)
-          .get();
-        sameAccSnap.docs.forEach((doc) => {
-          const otherUid = doc.data()?.userId;
-          if (otherUid && otherUid !== uid && !sharedAccountUsers.includes(otherUid)) {
-            sharedAccountUsers.push(otherUid);
-          }
-        });
-
-        // توافق مع الطلبات القديمة قبل إضافة accountInfoNormalized
-        if (sharedAccountUsers.length === 0) {
-          const legacyAccSnap = await db
+      if (reward.requiresEmail && normalizedAccountKey) {
+        try {
+          const sameAccSnap = await db
             .collection('redemption_requests')
-            .where('accountInfo', '==', accountInfo)
+            .where('accountInfoNormalized', '==', normalizedAccountKey)
             .limit(5)
             .get();
-          legacyAccSnap.docs.forEach((doc) => {
+          sameAccSnap.docs.forEach((doc) => {
             const otherUid = doc.data()?.userId;
             if (otherUid && otherUid !== uid && !sharedAccountUsers.includes(otherUid)) {
               sharedAccountUsers.push(otherUid);
             }
           });
-        }
-      } catch (_) {}
+
+          if (sharedAccountUsers.length === 0) {
+            const legacyAccSnap = await db
+              .collection('redemption_requests')
+              .where('accountInfo', '==', accountInfo)
+              .limit(5)
+              .get();
+            legacyAccSnap.docs.forEach((doc) => {
+              const otherUid = doc.data()?.userId;
+              if (otherUid && otherUid !== uid && !sharedAccountUsers.includes(otherUid)) {
+                sharedAccountUsers.push(otherUid);
+              }
+            });
+          }
+        } catch (_) {}
+      }
 
       const requestId = `REQ-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
       const userRef = db.collection('users').doc(uid);
@@ -1711,7 +1701,6 @@ app.post(
           { sourceKey: null, redeemedCoins: reward.cost, ip: clientIp }
         );
 
-        // تقييم مستوى المخاطرة التلقائي لتسهيل المراجعة اليدوية قبل التسليم
         const riskFlags = new Set(auditResult.flags);
         if (sharedAccountUsers.length > 0) riskFlags.add('SHARED_PAYOUT_ACCOUNT');
         if (sameDeviceUsersCount > 1) riskFlags.add('MULTI_ACCOUNT_DEVICE');
@@ -1764,7 +1753,6 @@ app.post(
           meta: { requestId, accountInfo },
         });
 
-        // تقرير التدقيق الجاهز للإدارة بنفس رقم الطلب
         t.set(redemptionAuditRef, {
           requestId,
           userId: uid,
@@ -1819,13 +1807,11 @@ app.post(
         return res.status(403).json({ success: false, error: 'USER_BANNED' });
       }
 
-      // 1. حذف المجموعات الفرعية للمستخدم (activity + ledger + audit) ثم ملف المستخدم
       await deleteCollectionInChunks(userRef.collection('activity'));
       await deleteCollectionInChunks(userRef.collection('ledger'));
       await deleteCollectionInChunks(userRef.collection('audit'));
       await userRef.delete();
 
-      // 2. حذف تذاكر الدعم الفني ورسائلها على دفعات لحماية الذاكرة
       while (true) {
         const ticketsSnap = await db
           .collection('support_tickets')
@@ -1841,7 +1827,6 @@ app.post(
         if (ticketsSnap.size < 50) break;
       }
 
-      // 3. حذف حساب Firebase Auth نهائياً
       try {
         await admin.auth().deleteUser(uid);
       } catch (authErr) {
