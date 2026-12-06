@@ -15,7 +15,13 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '50kb' }));
+// التقاط الـ rawBody قبل التحليل للتحقق الصارم من توقيع HMAC-SHA256 لـ Mooffers
+app.use(express.json({
+  limit: '50kb',
+  verify: (req, res, buf) => {
+    req.rawBody = buf;
+  },
+}));
 app.use(express.urlencoded({ extended: false, limit: '50kb' }));
 
 // معالجة أخطاء Body/JSON التالف بدون كشف تفاصيل السيرفر
@@ -108,6 +114,55 @@ function isValidSecret(provided, expected) {
   const a = crypto.createHash('sha256').update(String(provided)).digest();
   const b = crypto.createHash('sha256').update(String(expected)).digest();
   return crypto.timingSafeEqual(a, b);
+}
+
+// التحقق الصارم من توقيع Mooffers (HMAC-SHA256)
+function verifyMooffersSignature(req, secrets) {
+  const alg = String(req.header('X-Callback-Sign-Alg') || '').trim().toUpperCase();
+  const providedSig = String(req.header('X-Callback-Signature') || '').trim().toLowerCase();
+
+  if (alg !== 'HMAC-SHA256' || !/^[0-9a-f]{64}$/.test(providedSig)) {
+    return false;
+  }
+
+  const providedBuf = Buffer.from(providedSig, 'utf8');
+  const candidateInputs = [];
+
+  if (req.method === 'POST') {
+    if (!Buffer.isBuffer(req.rawBody)) return false;
+    candidateInputs.push(req.rawBody);
+  } else if (req.method === 'GET') {
+    const host = req.get('host');
+    if (!host) return false;
+    const httpsUrl = `https://${host}${req.originalUrl}`;
+    candidateInputs.push(httpsUrl);
+    const protoUrl = `${req.protocol}://${host}${req.originalUrl}`;
+    if (protoUrl !== httpsUrl) {
+      candidateInputs.push(protoUrl);
+    }
+  } else {
+    return false;
+  }
+
+  for (const secret of secrets) {
+    if (!secret) continue;
+    for (const input of candidateInputs) {
+      const expectedHex = crypto
+        .createHmac('sha256', secret)
+        .update(input)
+        .digest('hex')
+        .toLowerCase();
+      const expectedBuf = Buffer.from(expectedHex, 'utf8');
+      if (
+        expectedBuf.length === providedBuf.length &&
+        crypto.timingSafeEqual(expectedBuf, providedBuf)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 function getSafeBody(req) {
@@ -382,7 +437,7 @@ async function verifyAppCheck(req, res, next) {
 }
 
 app.get('/', (req, res) => {
-  res.status(200).send('Game Rewards Secure Server is Running!');
+  res.status(200).send('PlayFun Secure Server is Running!');
 });
 
 // مسار خفيف جداً لـ cron-job.org (بدون أي قراءة من Firestore)
@@ -396,7 +451,8 @@ app.get('/health', (req, res) => {
 const SUPPORT_EMAIL = escapeHtml(
   (process.env.SUPPORT_EMAIL || 'support0gamerewards.top@gmail.com').trim()
 );
-const APP_NAME = 'Game Rewards';
+const APP_NAME = 'PlayFun';
+const PACKAGE_ID = 'top.gamesrewards.app';
 
 const LEGAL_PAGE_STYLE = `
   body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; background: #f8f9fb; color: #1f2937; margin: 0; padding: 24px 16px; line-height: 1.7; }
@@ -423,7 +479,7 @@ app.get('/privacy-policy', (req, res) => {
 <body>
   <div class="card">
     <h1>Privacy Policy — ${APP_NAME}</h1>
-    <p class="meta">Last updated: November 2026 | Package ID: com.gamerewards.app</p>
+    <p class="meta">Last updated: December 2026 | Package ID: ${PACKAGE_ID}</p>
 
     <p>This Privacy Policy explains how <strong>${APP_NAME}</strong> ("we", "our", or "the App") collects, uses, and protects your information when you use our mobile application.</p>
 
@@ -449,7 +505,7 @@ app.get('/privacy-policy', (req, res) => {
     <ul>
       <li><strong>Google Firebase</strong> (Authentication, Cloud Firestore, App Check): <a href="https://firebase.google.com/support/privacy" target="_blank" rel="noopener">Firebase Privacy Policy</a></li>
       <li><strong>Google AdMob</strong> (Rewarded &amp; Banner Advertising): <a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Google Privacy Policy</a></li>
-      <li><strong>Partner Offerwalls (UPWALL &amp; AdMantum):</strong> Receive your anonymized App User ID to track completed offers and credit your virtual coin balance via secure server-to-server postbacks.</li>
+      <li><strong>Partner Offerwalls (UPWALL, AdMantum &amp; Mooffers):</strong> Receive your anonymized App User ID to track completed offers and surveys and credit your virtual coin balance via secure server-to-server postbacks.</li>
     </ul>
 
     <h2>4. Data Security &amp; Retention</h2>
@@ -486,7 +542,7 @@ app.get('/delete-account', (req, res) => {
 <body>
   <div class="card">
     <h1>Account &amp; Data Deletion — ${APP_NAME}</h1>
-    <p class="meta">App: ${APP_NAME} (com.gamerewards.app)</p>
+    <p class="meta">App: ${APP_NAME} (${PACKAGE_ID})</p>
 
     <p>Users of <strong>${APP_NAME}</strong> can request permanent deletion of their account and associated personal data at any time using either method below:</p>
 
@@ -522,7 +578,7 @@ app.get('/delete-account', (req, res) => {
 });
 
 // ==========================================
-// 1. مسارات الـ Postback (UPWALL & AdMantum) مع دعم Chargeback / Reversal
+// 1. مسارات الـ Postback (UPWALL, AdMantum, Mooffers) مع دعم Chargeback / Reversal
 // ==========================================
 function isReversalPostback(req, numericAmount) {
   if (numericAmount < 0) return true;
@@ -872,6 +928,109 @@ async function handleAdmantumPostback(req, res) {
   }
 }
 
+// ==========================================
+// Mooffers S2S Postback (Offers + Surveys | POST JSON & GET | HMAC-SHA256)
+// ==========================================
+async function handleMooffersPostback(req, res) {
+  try {
+    const primarySecret = (
+      process.env.MOOFFERS_POSTBACK_SECRET ||
+      process.env.MOOFFERS_SECRET ||
+      ''
+    ).trim();
+    const oldSecret = (process.env.MOOFFERS_POSTBACK_SECRET_OLD || '').trim();
+    const validSecrets = [primarySecret, oldSecret].filter(Boolean);
+
+    if (validSecrets.length === 0) {
+      console.error('❌ MOOFFERS_POSTBACK_SECRET is not configured in Render Environment!');
+      return res.status(500).json({ success: false, error: 'SERVER_NOT_CONFIGURED' });
+    }
+
+    if (!verifyMooffersSignature(req, validSecrets)) {
+      console.warn(`🚫 Unauthorized Mooffers postback signature from IP: ${req.ip}`);
+      return res.status(403).json({ success: false, error: 'INVALID_SIGNATURE' });
+    }
+
+    // التحقق من app_id إن وُجد في الطلب
+    const expectedAppId = (process.env.MOOFFERS_APP_ID || 'app_4adb8b4733805def').trim();
+    const providedAppId = getNonMacroParam(req, 'app_id');
+    if (providedAppId && expectedAppId && providedAppId !== expectedAppId) {
+      console.warn(`🚫 Mooffers app_id mismatch: ${providedAppId}`);
+      return res.status(403).json({ success: false, error: 'INVALID_APP_ID' });
+    }
+
+    const uid = getNonMacroParam(req, 'uid', 'user_id', 'subId');
+    const eventType = getNonMacroParam(req, 'event_type', 'type').toLowerCase();
+    const statusVal = getNonMacroParam(req, 'status', 'event_status').toLowerCase();
+    const refId = getNonMacroParam(req, 'ref_id');
+    const conversionId =
+      getNonMacroParam(req, 'conversion_id', 'transaction_id', 'tx_id', 'order_id') ||
+      String(req.header('Idempotency-Key') || req.header('X-Callback-Id') || '').trim();
+    const rewardRaw = getNonMacroParam(req, 'reward', 'amount', 'coins', 'virtual_currency');
+    const userOfferIp = getNonMacroParam(req, 'ip', 'ip_address', 'user_ip');
+
+    if (!uid || !conversionId) {
+      return res.status(400).json({ success: false, error: 'MISSING_REQUIRED_PARAMETERS' });
+    }
+
+    const numericReward = rewardRaw !== '' ? Number(rewardRaw) : 0;
+    const reversal =
+      eventType === 'reversal' ||
+      statusVal === 'reversed' ||
+      isReversalPostback(req, numericReward);
+
+    // تجاهل أحداث الاستبعاد (screenout) التي لا تمنح عملات مع إرجاع 200 لإيقاف إعادة المحاولة
+    if (!reversal && (eventType === 'screenout' || statusVal === 'screened_out')) {
+      if (!Number.isFinite(numericReward) || numericReward <= 0) {
+        return res.status(200).json({ success: true, ignored: 'SCREENOUT_NO_REWARD' });
+      }
+    }
+
+    let finalAmount = Number.isFinite(numericReward) ? Math.abs(numericReward) : 0;
+    const targetTxId = reversal && refId ? refId : conversionId;
+
+    // في حالة الإلغاء (reversal) بدون قيمة reward مرفقة، استرجاع قيمة المعاملة الأصلية من Firestore
+    if (reversal && finalAmount <= 0 && refId && isValidUid(uid)) {
+      const origDocId = `Mooffers_${sanitizeDocId(refId, 120)}_${sanitizeDocId(uid, 128)}`;
+      const origSnap = await db.collection('completed_offers').doc(origDocId).get();
+      if (origSnap.exists) {
+        finalAmount = Math.abs(Number(origSnap.data()?.coins || 0));
+      }
+    }
+
+    if (finalAmount <= 0) {
+      return res.status(200).json({
+        success: true,
+        ignored: reversal ? 'REVERSAL_ZERO_OR_UNMATCHED' : 'ZERO_REWARD',
+      });
+    }
+
+    const result = await processOfferPostback({
+      uid,
+      amount: reversal ? -finalAmount : finalAmount,
+      network: 'Mooffers',
+      offerId: targetTxId,
+      isReversal: reversal,
+      postbackIp: getClientIp(req),
+      userOfferIp,
+    });
+
+    if (!result.ignoredReason) {
+      console.log(
+        result.reversal
+          ? `⚠️ Mooffers CHARGEBACK: User ${uid} deducted ${result.coins} coins (ref: ${targetTxId}).`
+          : `✅ Mooffers: User ${uid} credited with ${result.coins} coins (id: ${targetTxId}).`
+      );
+    }
+
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    console.error('❌ Mooffers Postback Error:', error.message);
+    const code = error.statusCode || 500;
+    return res.status(code).json({ success: false, error: 'POSTBACK_ERROR' });
+  }
+}
+
 app.route('/upwall-postback')
   .get(postbackLimiter, handleUpwallPostback)
   .post(postbackLimiter, handleUpwallPostback);
@@ -879,6 +1038,10 @@ app.route('/upwall-postback')
 app.route('/admantum-postback')
   .get(postbackLimiter, handleAdmantumPostback)
   .post(postbackLimiter, handleAdmantumPostback);
+
+app.route('/mooffers-postback')
+  .get(postbackLimiter, handleMooffersPostback)
+  .post(postbackLimiter, handleMooffersPostback);
 
 // ==========================================
 // 2. مسار لوحة المتصدرين الآمن (مع حماية ضد Cache Stampede)
@@ -950,7 +1113,7 @@ app.get(
 // 3. مسارات التطبيق المحمية (Server-Side + Ledger + IP Audit)
 // ==========================================
 
-// 🎬 مكافأة الفيديوهات (كل 4 دقائق • 18 عملة • حد أقصى يومي لحماية AdMob)
+// 🎬 مكافأة الفيديوهات (كل 4 دقائق • 13 عملة • حد أقصى يومي لحماية AdMob)
 app.post(
   '/api/claim-ad',
   preAuthIpLimiter,
