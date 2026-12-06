@@ -88,11 +88,14 @@ const WHEEL_WEIGHTS = [5000, 3500, 1200, 150, 80, 50, 18, 2];
 const SCRATCH_PRIZES = [5, 10, 20, 50, 100, 250];
 const SCRATCH_WEIGHTS = [400, 300, 150, 100, 40, 10];
 
-// كتالوج الجوائز الرسمي على السيرفر (الأكواد تُسلّم مباشرةً داخل المخزون في التطبيق، وPayPal فقط يتطلب بريداً)
+// كتالوج الجوائز الرسمي على السيرفر (الأكواد والبطاقات تُسلّم مباشرةً داخل المخزون في التطبيق، وPayPal فقط يتطلب بريداً)
 const REWARDS_CATALOG = Object.freeze({
   google_play_10: Object.freeze({ title: 'Google Play $10', cost: 130000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: false }),
   google_play_20: Object.freeze({ title: 'Google Play $20', cost: 250000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: false }),
   amazon_20:      Object.freeze({ title: 'Amazon $20', cost: 250000, category: 'Amazon', imageUrl: 'assets/images/amazon.png', requiresEmail: false }),
+  visa_3:         Object.freeze({ title: 'Visa Gift Card $3', cost: 39000, category: 'Visa', imageUrl: 'assets/images/visa.png', requiresEmail: false }),
+  visa_8:         Object.freeze({ title: 'Visa Gift Card $8', cost: 104000, category: 'Visa', imageUrl: 'assets/images/visa.png', requiresEmail: false }),
+  visa_10:        Object.freeze({ title: 'Visa Gift Card $10', cost: 130000, category: 'Visa', imageUrl: 'assets/images/visa.png', requiresEmail: false }),
   paypal_10:      Object.freeze({ title: 'PayPal $10', cost: 130000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
   paypal_15:      Object.freeze({ title: 'PayPal $15', cost: 195000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
   paypal_20:      Object.freeze({ title: 'PayPal $20', cost: 250000, category: 'PayPal', imageUrl: 'assets/images/paypal.jpg', requiresEmail: true }),
@@ -641,7 +644,7 @@ app.get('/privacy-policy', (req, res) => {
     <p>${APP_NAME} is intended for users aged <strong>18 and older</strong> and is not directed to children under the age of 13 (or the applicable minimum age in your jurisdiction). We do not knowingly collect personal information from children. If you believe a child has provided us with personal data, please contact us immediately so we can delete it.</p>
 
     <h2>7. Disclaimer</h2>
-    <p>${APP_NAME} is an independent loyalty rewards application and is not affiliated with, sponsored by, or endorsed by Google LLC, Apple Inc., Amazon, PayPal, or the publishers of PUBG Mobile or Free Fire. All trademarks belong to their respective owners.</p>
+    <p>${APP_NAME} is an independent loyalty rewards application and is not affiliated with, sponsored by, or endorsed by Google LLC, Apple Inc., Amazon, Visa Inc., PayPal, or the publishers of PUBG Mobile or Free Fire. All trademarks belong to their respective owners.</p>
 
     <h2>8. Changes to This Policy</h2>
     <p>We may update this Privacy Policy from time to time. Any changes will be posted on this page with an updated revision date.</p>
