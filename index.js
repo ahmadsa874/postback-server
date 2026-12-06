@@ -52,10 +52,33 @@ const db = admin.firestore();
 
 const MAX_SINGLE_REWARD = 500000;
 const MIN_OFFER_COINS_FOR_CHALLENGE = 20;      // حد أدنى لقيمة العرض ليُحتسب في تحدي الـ 5 عروض
-const AD_REWARD_COINS = 13;
 const AD_COOLDOWN_MS = 4 * 60 * 1000;          // 4 دقائق بتوقيت السيرفر
-const MAX_DAILY_ADS = 40;                      // حد يومي لحماية حساب AdMob من النقرات المفرطة
 const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 ساعة للعجلة والبطاقة
+
+// شرائح مكافأة الفيديو حسب قوة الـ eCPM لكل دولة (لحماية الربحية في كل الأسواق)
+const AD_TIERS = Object.freeze({
+  tier1: Object.freeze({ tier: 'tier1', rewardCoins: 13, maxDailyAds: 40 }),
+  tier2: Object.freeze({ tier: 'tier2', rewardCoins: 7, maxDailyAds: 30 }),
+  tier3: Object.freeze({ tier: 'tier3', rewardCoins: 4, maxDailyAds: 20 }),
+});
+
+const TIER1_COUNTRIES = new Set([
+  'US', 'CA', 'GB', 'AU', 'NZ', 'DE', 'FR', 'NL', 'CH', 'NO', 'SE', 'DK',
+  'FI', 'AT', 'BE', 'IE', 'LU', 'JP', 'KR', 'SG', 'AE', 'SA', 'QA', 'KW',
+  'BH', 'OM', 'IT', 'ES',
+]);
+
+const TIER2_COUNTRIES = new Set([
+  'PL', 'CZ', 'PT', 'GR', 'TR', 'BR', 'MX', 'CL', 'CO', 'AR', 'MY', 'TH',
+  'TW', 'HK', 'ZA', 'RO', 'HU', 'HR', 'BG', 'CY', 'MT', 'EE', 'LV', 'LT',
+  'SK', 'SI', 'IS', 'UY', 'CR', 'PA', 'PR',
+]);
+
+// ذاكرة مؤقتة آمنة لتخزين دولة كل IP (تُستخدم فقط إذا لم تتوفر ترويسة CF-IPCountry)
+const ipCountryCache = new Map();
+const IP_COUNTRY_CACHE_MAX = 5000;
+const IP_COUNTRY_TTL_MS = 24 * 60 * 60 * 1000;
+const IP_COUNTRY_NEG_TTL_MS = 10 * 60 * 1000;
 
 // جوائز واحتمالات عجلة الحظ (مجموع الأوزان = 10000)
 const WHEEL_PRIZES = [2, 5, 8, 15, 25, 50, 100, 500];
@@ -65,7 +88,7 @@ const WHEEL_WEIGHTS = [5000, 3500, 1200, 150, 80, 50, 18, 2];
 const SCRATCH_PRIZES = [5, 10, 20, 50, 100, 250];
 const SCRATCH_WEIGHTS = [400, 300, 150, 100, 40, 10];
 
-// كتالوج الجوائز الرسمي على السيرفر (مجمّد ومعزول — الأكواد تُسلّم مباشرةً داخل المخزون في التطبيق، وPayPal فقط يتطلب بريداً)
+// كتالوج الجوائز الرسمي على السيرفر (الأكواد تُسلّم مباشرةً داخل المخزون في التطبيق، وPayPal فقط يتطلب بريداً)
 const REWARDS_CATALOG = Object.freeze({
   google_play_10: Object.freeze({ title: 'Google Play $10', cost: 130000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: false }),
   google_play_20: Object.freeze({ title: 'Google Play $20', cost: 250000, category: 'Google Play', imageUrl: 'assets/images/google_play.jpg', requiresEmail: false }),
@@ -84,9 +107,6 @@ const REWARDS_CATALOG = Object.freeze({
 });
 
 // محددات الطلبات:
-// 1) postbackLimiter لسيرفرات العروض
-// 2) preAuthIpLimiter مرن لحماية الشبكات المشتركة (CGNAT) ومراجعي Google
-// 3) userApiLimiter صارم لكل مستخدم موثّق عبر UID بعد التحقق من التوكن
 const postbackLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 240,
@@ -114,6 +134,7 @@ const userApiLimiter = rateLimit({
 
 const CONTROL_CHARS_REGEX = /[\x00-\x1F\x7F]+/g;
 const UNREPLACED_MACRO_REGEX = /^(\{\{?[a-zA-Z0-9_.-]+\}?\}|\[[a-zA-Z0-9_.-]+\]|%[a-zA-Z0-9_.-]+%)$/;
+const ISO_COUNTRY_REGEX = /^[A-Z]{2}$/;
 
 // مقارنة آمنة زمنياً بدون تسريب طول كلمة السر
 function isValidSecret(provided, expected) {
@@ -231,6 +252,76 @@ function sanitizeUserIp(rawIp) {
   return cleaned;
 }
 
+function setCachedIpCountry(ip, country, ttlMs) {
+  if (ipCountryCache.size >= IP_COUNTRY_CACHE_MAX) {
+    const oldestKey = ipCountryCache.keys().next().value;
+    if (oldestKey !== undefined) ipCountryCache.delete(oldestKey);
+  }
+  ipCountryCache.set(ip, { country, expiresAt: Date.now() + ttlMs });
+}
+
+// تحديد دولة الطلب على السيرفر (أولوية لـ Cloudflare CF-IPCountry ثم كاش GeoIP آمن)
+async function resolveCountryForRequest(req) {
+  const proxyCountry = String(
+    req.header('cf-ipcountry') || req.header('x-vercel-ip-country') || ''
+  ).trim().toUpperCase();
+
+  if (
+    ISO_COUNTRY_REGEX.test(proxyCountry) &&
+    proxyCountry !== 'XX' &&
+    proxyCountry !== 'T1'
+  ) {
+    return proxyCountry;
+  }
+
+  const ip = sanitizeUserIp(getClientIp(req));
+  if (!ip) return 'XX';
+
+  const cached = ipCountryCache.get(ip);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.country;
+  }
+
+  if (typeof fetch !== 'function') return 'XX';
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 2500);
+  try {
+    const response = await fetch(
+      `https://api.country.is/${encodeURIComponent(ip)}`,
+      { signal: controller.signal }
+    );
+    if (response.ok) {
+      const data = await response.json();
+      const code = String(data?.country || '').trim().toUpperCase();
+      if (ISO_COUNTRY_REGEX.test(code) && code !== 'XX' && code !== 'T1') {
+        setCachedIpCountry(ip, code, IP_COUNTRY_TTL_MS);
+        return code;
+      }
+    }
+  } catch (_) {
+    // في حال فشل الاستعلام الخارجي نعود للشريحة الاقتصادية بأمان بدون تعطيل المستخدم
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  setCachedIpCountry(ip, 'XX', IP_COUNTRY_NEG_TTL_MS);
+  return 'XX';
+}
+
+function getAdTierForCountry(countryCode) {
+  const code = String(countryCode || '').trim().toUpperCase();
+  if (TIER1_COUNTRIES.has(code)) return AD_TIERS.tier1;
+  if (TIER2_COUNTRIES.has(code)) return AD_TIERS.tier2;
+  return AD_TIERS.tier3;
+}
+
+async function resolveAdTierForRequest(req) {
+  const country = await resolveCountryForRequest(req);
+  const tierConfig = getAdTierForCountry(country);
+  return { country, ...tierConfig };
+}
+
 function isValidUid(uid) {
   return typeof uid === 'string' && /^[a-zA-Z0-9_-]{6,128}$/.test(uid);
 }
@@ -287,7 +378,7 @@ function pickWeightedIndex(weights) {
 }
 
 // ==========================================
-// دوال التدقيق المالي ومراقبة الـ IP والـ Chargeback (Ledger & Audit)
+// دوال التدقيق المالي ومراقبة الـ IP والدولة والـ Chargeback (Ledger & Audit)
 // ==========================================
 function buildAuditUpdate(
   auditData,
@@ -298,12 +389,15 @@ function buildAuditUpdate(
     chargebackCoins = 0,
     unrecoveredDebt = 0,
     ip = null,
+    country = null,
   }
 ) {
   const data = auditData || {};
   const prevIp = typeof data.lastIp === 'string' ? data.lastIp : '';
   const recentIps = Array.isArray(data.recentIps) ? data.recentIps.slice(0, 20) : [];
   let ipChangeCount = Number(data.ipChangeCount || 0);
+  const prevCountry = typeof data.lastCountry === 'string' ? data.lastCountry : '';
+  const recentCountries = Array.isArray(data.recentCountries) ? data.recentCountries.slice(0, 10) : [];
   const flags = new Set(Array.isArray(data.flags) ? data.flags : []);
 
   const update = {
@@ -333,6 +427,24 @@ function buildAuditUpdate(
     update.uniqueIpCount = recentIps.length;
     update.ipChangeCount = ipChangeCount;
     update.lastActionAt = admin.firestore.FieldValue.serverTimestamp();
+  }
+
+  const cleanCountry = String(country || '').trim().toUpperCase();
+  if (ISO_COUNTRY_REGEX.test(cleanCountry) && cleanCountry !== 'XX' && cleanCountry !== 'T1') {
+    if (!recentCountries.includes(cleanCountry)) {
+      recentCountries.unshift(cleanCountry);
+      if (recentCountries.length > 10) recentCountries.pop();
+    }
+    if (prevCountry && prevCountry !== cleanCountry) {
+      if (data.lastActionAt && typeof data.lastActionAt.toMillis === 'function') {
+        const diffMs = Date.now() - data.lastActionAt.toMillis();
+        if (diffMs < 6 * 60 * 60 * 1000) {
+          flags.add('RAPID_COUNTRY_SWITCH');
+        }
+      }
+    }
+    update.lastCountry = cleanCountry;
+    update.recentCountries = recentCountries;
   }
 
   const prevBreakdown = (data.earnedBreakdown && typeof data.earnedBreakdown === 'object')
@@ -381,6 +493,8 @@ function buildAuditUpdate(
     uniqueIpCount: recentIps.length,
     ipChangeCount,
     lastIp: update.lastIp || prevIp || 'unknown',
+    lastCountry: update.lastCountry || prevCountry || 'XX',
+    recentCountries,
   };
 }
 
@@ -1140,10 +1254,41 @@ app.get(
 );
 
 // ==========================================
-// 3. مسارات التطبيق المحمية (Server-Side + Ledger + IP Audit)
+// 3. مسارات التطبيق المحمية (Server-Side + Ledger + IP & Country Audit)
 // ==========================================
 
-// 🎬 مكافأة الفيديوهات (كل 4 دقائق • 13 عملة • حد أقصى يومي لحماية AdMob)
+// 📊 إعدادات الفيديو الديناميكية حسب دولة اللاعب (بدون أي قراءة من Firestore)
+app.get(
+  '/api/ad-config',
+  preAuthIpLimiter,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
+    try {
+      const adTier = await resolveAdTierForRequest(req);
+      return res.status(200).json({
+        success: true,
+        country: adTier.country,
+        tier: adTier.tier,
+        rewardCoins: adTier.rewardCoins,
+        maxDailyAds: adTier.maxDailyAds,
+        cooldownSeconds: Math.floor(AD_COOLDOWN_MS / 1000),
+      });
+    } catch (err) {
+      console.error('❌ /api/ad-config Error:', err);
+      return res.status(200).json({
+        success: true,
+        country: 'XX',
+        tier: AD_TIERS.tier3.tier,
+        rewardCoins: AD_TIERS.tier3.rewardCoins,
+        maxDailyAds: AD_TIERS.tier3.maxDailyAds,
+        cooldownSeconds: Math.floor(AD_COOLDOWN_MS / 1000),
+      });
+    }
+  }
+);
+
+// 🎬 مكافأة الفيديوهات (كل 4 دقائق • مكافأة وحد يومي ديناميكي حسب دولة اللاعب لحماية الربحية وAdMob)
 app.post(
   '/api/claim-ad',
   preAuthIpLimiter,
@@ -1154,6 +1299,7 @@ app.post(
     try {
       const uid = req.uid;
       const clientIp = getClientIp(req);
+      const adTier = await resolveAdTierForRequest(req);
       const today = getTodayUtcKey();
       const userRef = db.collection('users').doc(uid);
       const adRef = userRef.collection('activity').doc('ads');
@@ -1168,11 +1314,13 @@ app.post(
         const adData = adDoc.exists ? (adDoc.data() || {}) : {};
 
         const prevCount = adData.ads_date === today ? Number(adData.ads_watched || 0) : 0;
-        if (prevCount >= MAX_DAILY_ADS) {
+        if (prevCount >= adTier.maxDailyAds) {
           throw {
             status: 429,
             message: 'DAILY_LIMIT_REACHED',
             remainingSeconds: getSecondsUntilUtcMidnight(),
+            maxDailyAds: adTier.maxDailyAds,
+            reward: adTier.rewardCoins,
           };
         }
 
@@ -1180,20 +1328,31 @@ app.post(
           const elapsedMs = Date.now() - adData.last_ad_time.toMillis();
           if (elapsedMs < AD_COOLDOWN_MS) {
             const remainingSeconds = Math.ceil((AD_COOLDOWN_MS - elapsedMs) / 1000);
-            throw { status: 429, message: 'COOLDOWN', remainingSeconds };
+            throw {
+              status: 429,
+              message: 'COOLDOWN',
+              remainingSeconds,
+              maxDailyAds: adTier.maxDailyAds,
+              reward: adTier.rewardCoins,
+            };
           }
         }
 
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
-          { sourceKey: 'ad', earnedCoins: AD_REWARD_COINS, ip: clientIp }
+          {
+            sourceKey: 'ad',
+            earnedCoins: adTier.rewardCoins,
+            ip: clientIp,
+            country: adTier.country,
+          }
         );
 
         const newAdsWatched = prevCount + 1;
 
         t.update(userRef, {
-          coins: admin.firestore.FieldValue.increment(AD_REWARD_COINS),
+          coins: admin.firestore.FieldValue.increment(adTier.rewardCoins),
           lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
         });
 
@@ -1201,18 +1360,31 @@ app.post(
           ads_watched: newAdsWatched,
           ads_date: today,
           last_ad_time: admin.firestore.FieldValue.serverTimestamp(),
+          last_tier: adTier.tier,
+          last_country: adTier.country,
         }, { merge: true });
 
         t.set(auditRef, auditResult.update, { merge: true });
         writeLedgerEntry(t, userRef, {
           type: 'ad',
-          amount: AD_REWARD_COINS,
+          amount: adTier.rewardCoins,
           source: 'AdMob',
           ip: clientIp,
-          meta: { dailyCount: newAdsWatched, date: today },
+          meta: {
+            dailyCount: newAdsWatched,
+            date: today,
+            country: adTier.country,
+            tier: adTier.tier,
+          },
         });
 
-        return { adsWatched: newAdsWatched, reward: AD_REWARD_COINS };
+        return {
+          adsWatched: newAdsWatched,
+          reward: adTier.rewardCoins,
+          maxDailyAds: adTier.maxDailyAds,
+          tier: adTier.tier,
+          country: adTier.country,
+        };
       });
 
       return res.status(200).json({ success: true, ...result });
@@ -1222,6 +1394,8 @@ app.post(
           success: false,
           error: err.message,
           remainingSeconds: err.remainingSeconds || 0,
+          ...(err.maxDailyAds ? { maxDailyAds: err.maxDailyAds } : {}),
+          ...(err.reward ? { reward: err.reward } : {}),
         });
       }
       console.error('❌ /api/claim-ad Error:', err);
@@ -1241,6 +1415,7 @@ app.post(
     try {
       const uid = req.uid;
       const clientIp = getClientIp(req);
+      const country = await resolveCountryForRequest(req);
       const userRef = db.collection('users').doc(uid);
       const wheelRef = userRef.collection('activity').doc('wheel');
       const auditRef = userRef.collection('audit').doc('security');
@@ -1267,7 +1442,7 @@ app.post(
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
-          { sourceKey: 'wheel', earnedCoins: reward, ip: clientIp }
+          { sourceKey: 'wheel', earnedCoins: reward, ip: clientIp, country }
         );
 
         t.update(userRef, {
@@ -1286,6 +1461,7 @@ app.post(
           amount: reward,
           source: 'LuckyWheel',
           ip: clientIp,
+          meta: { country },
         });
 
         return { prizeIndex, reward };
@@ -1317,6 +1493,7 @@ app.post(
     try {
       const uid = req.uid;
       const clientIp = getClientIp(req);
+      const country = await resolveCountryForRequest(req);
       const userRef = db.collection('users').doc(uid);
       const scratchRef = userRef.collection('activity').doc('scratch');
       const auditRef = userRef.collection('audit').doc('security');
@@ -1343,7 +1520,7 @@ app.post(
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
-          { sourceKey: 'scratch', earnedCoins: reward, ip: clientIp }
+          { sourceKey: 'scratch', earnedCoins: reward, ip: clientIp, country }
         );
 
         t.update(userRef, {
@@ -1362,6 +1539,7 @@ app.post(
           amount: reward,
           source: 'LuckyCard',
           ip: clientIp,
+          meta: { country },
         });
 
         return { reward };
@@ -1393,6 +1571,7 @@ app.post(
     try {
       const uid = req.uid;
       const clientIp = getClientIp(req);
+      const country = await resolveCountryForRequest(req);
       const body = getSafeBody(req);
       const type = String(body.type || '').trim();
       const today = getTodayUtcKey();
@@ -1436,7 +1615,7 @@ app.post(
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
-          { sourceKey: 'challenge', earnedCoins: reward, ip: clientIp }
+          { sourceKey: 'challenge', earnedCoins: reward, ip: clientIp, country }
         );
 
         t.update(userRef, {
@@ -1451,6 +1630,7 @@ app.post(
           amount: reward,
           source: 'GamingChallenge',
           ip: clientIp,
+          meta: { country },
         });
 
         return { reward };
@@ -1478,6 +1658,7 @@ app.post(
     try {
       const uid = req.uid;
       const clientIp = getClientIp(req);
+      const country = await resolveCountryForRequest(req);
       const body = getSafeBody(req);
       const inputCode = String(body.code || '').trim().toUpperCase();
       if (!/^[A-Z0-9_-]{4,32}$/.test(inputCode)) {
@@ -1535,7 +1716,7 @@ app.post(
 
         const userAuditResult = buildAuditUpdate(
           userAuditDoc.exists ? userAuditDoc.data() : {},
-          { sourceKey: 'referral', earnedCoins: 100, ip: clientIp }
+          { sourceKey: 'referral', earnedCoins: 100, ip: clientIp, country }
         );
         const referrerAuditResult = buildAuditUpdate(
           referrerAuditDoc.exists ? referrerAuditDoc.data() : {},
@@ -1547,6 +1728,7 @@ app.post(
           referrerUid: referrerDoc.id,
           code: inputCode,
           ip: clientIp,
+          country,
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
         };
 
@@ -1573,7 +1755,7 @@ app.post(
           amount: 100,
           source: 'Referral',
           ip: clientIp,
-          meta: { referrerUid: referrerDoc.id, code: inputCode },
+          meta: { referrerUid: referrerDoc.id, code: inputCode, country },
         });
         writeLedgerEntry(t, referrerDoc.ref, {
           type: 'referral_reward',
@@ -1606,6 +1788,7 @@ app.post(
     try {
       const uid = req.uid;
       const clientIp = getClientIp(req);
+      const country = await resolveCountryForRequest(req);
       const body = getSafeBody(req);
       const rewardId = String(body.rewardId || '').trim();
 
@@ -1698,7 +1881,7 @@ app.post(
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
-          { sourceKey: null, redeemedCoins: reward.cost, ip: clientIp }
+          { sourceKey: null, redeemedCoins: reward.cost, ip: clientIp, country }
         );
 
         const riskFlags = new Set(auditResult.flags);
@@ -1716,7 +1899,8 @@ app.post(
           flagList.includes('HAS_CHARGEBACK') ||
           flagList.includes('SHARED_PAYOUT_ACCOUNT') ||
           flagList.includes('MULTI_ACCOUNT_DEVICE') ||
-          flagList.includes('BALANCE_MISMATCH')
+          flagList.includes('BALANCE_MISMATCH') ||
+          flagList.includes('RAPID_COUNTRY_SWITCH')
         ) {
           riskLevel = 'HIGH';
         } else if (flagList.length > 0) {
@@ -1750,7 +1934,7 @@ app.post(
           amount: -reward.cost,
           source: rewardId,
           ip: clientIp,
-          meta: { requestId, accountInfo },
+          meta: { requestId, accountInfo, country },
         });
 
         t.set(redemptionAuditRef, {
@@ -1762,6 +1946,8 @@ app.post(
           cost: reward.cost,
           accountInfo,
           requestIp: clientIp,
+          requestCountry: country,
+          recentCountries: auditResult.recentCountries,
           riskLevel,
           riskFlags: flagList,
           sharedAccountUsers,
