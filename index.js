@@ -212,7 +212,9 @@ function sanitizeUserIp(rawIp) {
   if (
     !cleaned ||
     cleaned === '0.0.0.0' ||
+    cleaned === '127.0.0.1' ||
     cleaned === '::' ||
+    cleaned === '::1' ||
     cleaned.includes('{') ||
     cleaned.length > 64
   ) {
@@ -963,10 +965,34 @@ async function handleMooffersPostback(req, res) {
     const eventType = getNonMacroParam(req, 'event_type', 'type').toLowerCase();
     const statusVal = getNonMacroParam(req, 'status', 'event_status').toLowerCase();
     const refId = getNonMacroParam(req, 'ref_id');
+    const isTest =
+      getNonMacroParam(req, 'is_test').toLowerCase() === 'true' ||
+      getNonMacroParam(req, 'traffic_mode').toLowerCase() === 'test';
+
+    // يدعم كلاً من صيغة Survey (conversion_id) وصيغة Offer (conversion_no / network_tx_id / callback_id)
     const conversionId =
-      getNonMacroParam(req, 'conversion_id', 'transaction_id', 'tx_id', 'order_id') ||
+      getNonMacroParam(
+        req,
+        'conversion_id',
+        'conversion_no',
+        'network_tx_id',
+        'reward_log_id',
+        'callback_id',
+        'callback_no',
+        'transaction_id',
+        'tx_id',
+        'order_id'
+      ) ||
       String(req.header('Idempotency-Key') || req.header('X-Callback-Id') || '').trim();
-    const rewardRaw = getNonMacroParam(req, 'reward', 'amount', 'coins', 'virtual_currency');
+
+    const rewardRaw = getNonMacroParam(
+      req,
+      'reward',
+      'reward_virtual',
+      'amount',
+      'coins',
+      'virtual_currency'
+    );
     const userOfferIp = getNonMacroParam(req, 'ip', 'ip_address', 'user_ip');
 
     if (!uid || !conversionId) {
@@ -979,6 +1005,11 @@ async function handleMooffersPostback(req, res) {
       statusVal === 'reversed' ||
       isReversalPostback(req, numericReward);
 
+    // منع صرف العملات للطلبات المعلّقة قبل اعتمادها
+    if (!reversal && ['pending', 'hold', 'processing'].includes(statusVal)) {
+      return res.status(200).json({ success: true, ignored: 'PENDING_STATUS' });
+    }
+
     // تجاهل أحداث الاستبعاد (screenout) التي لا تمنح عملات مع إرجاع 200 لإيقاف إعادة المحاولة
     if (!reversal && (eventType === 'screenout' || statusVal === 'screened_out')) {
       if (!Number.isFinite(numericReward) || numericReward <= 0) {
@@ -990,8 +1021,8 @@ async function handleMooffersPostback(req, res) {
     const targetTxId = reversal && refId ? refId : conversionId;
 
     // في حالة الإلغاء (reversal) بدون قيمة reward مرفقة، استرجاع قيمة المعاملة الأصلية من Firestore
-    if (reversal && finalAmount <= 0 && refId && isValidUid(uid)) {
-      const origDocId = `Mooffers_${sanitizeDocId(refId, 120)}_${sanitizeDocId(uid, 128)}`;
+    if (reversal && finalAmount <= 0 && targetTxId && isValidUid(uid)) {
+      const origDocId = `Mooffers_${sanitizeDocId(targetTxId, 120)}_${sanitizeDocId(uid, 128)}`;
       const origSnap = await db.collection('completed_offers').doc(origDocId).get();
       if (origSnap.exists) {
         finalAmount = Math.abs(Number(origSnap.data()?.coins || 0));
@@ -1016,10 +1047,11 @@ async function handleMooffersPostback(req, res) {
     });
 
     if (!result.ignoredReason) {
+      const tag = isTest ? '🧪 [TEST] ' : '';
       console.log(
         result.reversal
-          ? `⚠️ Mooffers CHARGEBACK: User ${uid} deducted ${result.coins} coins (ref: ${targetTxId}).`
-          : `✅ Mooffers: User ${uid} credited with ${result.coins} coins (id: ${targetTxId}).`
+          ? `${tag}⚠️ Mooffers CHARGEBACK: User ${uid} deducted ${result.coins} coins (ref: ${targetTxId}).`
+          : `${tag}✅ Mooffers: User ${uid} credited with ${result.coins} coins (id: ${targetTxId}).`
       );
     }
 
