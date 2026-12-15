@@ -51,34 +51,28 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT) {
 const db = admin.firestore();
 
 const MAX_SINGLE_REWARD = 500000;
-const MIN_OFFER_COINS_FOR_CHALLENGE = 20;      // حد أدنى لقيمة العرض ليُحتسب في تحدي الـ 5 عروض
-const AD_COOLDOWN_MS = 4 * 60 * 1000;          // 4 دقائق بتوقيت السيرفر
-const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000; // 24 ساعة للعجلة والبطاقة
+const MIN_OFFER_COINS_FOR_CHALLENGE = 20;       // حد أدنى لقيمة العرض ليُحتسب في تحدي الـ 5 عروض
+const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;  // 24 ساعة للعجلة والبطاقة
 
-// شرائح مكافأة الفيديو حسب قوة الـ eCPM لكل دولة (لحماية الربحية في كل الأسواق)
-const AD_TIERS = Object.freeze({
-  tier1: Object.freeze({ tier: 'tier1', rewardCoins: 13, maxDailyAds: 40 }),
-  tier2: Object.freeze({ tier: 'tier2', rewardCoins: 7, maxDailyAds: 30 }),
-  tier3: Object.freeze({ tier: 'tier3', rewardCoins: 4, maxDailyAds: 20 }),
-});
+// ثوابت نظام الجواهر وعضوية VIP الذهبي (مفصولة كلياً عن عملات السحب لحماية AdMob)
+const VIP_GEMS_PER_AD = 5;
+const VIP_GOLD_COST_GEMS = 5000;
+const VIP_DAILY_AD_CAP = 15;
+const VIP_AD_COOLDOWN_MS = 3 * 60 * 1000;       // 3 دقائق (180 ثانية)
 
-const TIER1_COUNTRIES = new Set([
-  'US', 'CA', 'GB', 'AU', 'NZ', 'DE', 'FR', 'NL', 'CH', 'NO', 'SE', 'DK',
-  'FI', 'AT', 'BE', 'IE', 'LU', 'JP', 'KR', 'SG', 'AE', 'SA', 'QA', 'KW',
-  'BH', 'OM', 'IT', 'ES',
-]);
+// قائمة UIDs مستثناة من حظر الـ VPN (مفيدة لحساب المطوّر أثناء الاختبار عبر Render Env)
+const VPN_EXEMPT_UIDS = new Set(
+  String(process.env.VPN_EXEMPT_UIDS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+);
 
-const TIER2_COUNTRIES = new Set([
-  'PL', 'CZ', 'PT', 'GR', 'TR', 'BR', 'MX', 'CL', 'CO', 'AR', 'MY', 'TH',
-  'TW', 'HK', 'ZA', 'RO', 'HU', 'HR', 'BG', 'CY', 'MT', 'EE', 'LV', 'LT',
-  'SK', 'SI', 'IS', 'UY', 'CR', 'PA', 'PR',
-]);
-
-// ذاكرة مؤقتة آمنة لتخزين دولة كل IP (تُستخدم فقط إذا لم تتوفر ترويسة CF-IPCountry)
-const ipCountryCache = new Map();
-const IP_COUNTRY_CACHE_MAX = 5000;
-const IP_COUNTRY_TTL_MS = 24 * 60 * 60 * 1000;
-const IP_COUNTRY_NEG_TTL_MS = 10 * 60 * 1000;
+// ذاكرة مؤقتة آمنة لتخزين فحص الـ IP (الدولة + كشف VPN/Proxy/Tor/Datacenter)
+const ipIntelCache = new Map();
+const IP_INTEL_CACHE_MAX = 5000;
+const IP_INTEL_TTL_MS = 60 * 60 * 1000;         // ساعة واحدة للنتائج الناجحة
+const IP_INTEL_NEG_TTL_MS = 10 * 60 * 1000;     // 10 دقائق عند فشل الاستعلام الخارجي
 
 // جوائز واحتمالات عجلة الحظ (مجموع الأوزان = 10000)
 const WHEEL_PRIZES = [2, 5, 8, 15, 25, 50, 100, 500];
@@ -138,6 +132,7 @@ const userApiLimiter = rateLimit({
 const CONTROL_CHARS_REGEX = /[\x00-\x1F\x7F]+/g;
 const UNREPLACED_MACRO_REGEX = /^(\{\{?[a-zA-Z0-9_.-]+\}?\}|\[[a-zA-Z0-9_.-]+\]|%[a-zA-Z0-9_.-]+%)$/;
 const ISO_COUNTRY_REGEX = /^[A-Z]{2}$/;
+const DEVICE_ID_REGEX = /^[a-zA-Z0-9_-]{8,128}$/;
 
 // مقارنة آمنة زمنياً بدون تسريب طول كلمة السر
 function isValidSecret(provided, expected) {
@@ -233,7 +228,8 @@ function getNonMacroParam(req, ...keys) {
 }
 
 function getClientIp(req) {
-  const raw = String(req.ip || '').trim();
+  const cfIp = String(req.header('cf-connecting-ip') || '').trim();
+  const raw = cfIp || String(req.ip || '').trim();
   if (!raw) return 'unknown';
   return raw.replace(/^::ffff:/, '').slice(0, 64);
 }
@@ -255,74 +251,291 @@ function sanitizeUserIp(rawIp) {
   return cleaned;
 }
 
-function setCachedIpCountry(ip, country, ttlMs) {
-  if (ipCountryCache.size >= IP_COUNTRY_CACHE_MAX) {
-    const oldestKey = ipCountryCache.keys().next().value;
-    if (oldestKey !== undefined) ipCountryCache.delete(oldestKey);
+function sanitizeIsoCountry(value) {
+  const code = String(value || '').trim().toUpperCase();
+  if (ISO_COUNTRY_REGEX.test(code) && code !== 'XX' && code !== 'T1') {
+    return code;
   }
-  ipCountryCache.set(ip, { country, expiresAt: Date.now() + ttlMs });
+  return '';
 }
 
-// تحديد دولة الطلب على السيرفر (أولوية لـ Cloudflare CF-IPCountry ثم كاش GeoIP آمن)
-async function resolveCountryForRequest(req) {
-  const proxyCountry = String(
-    req.header('cf-ipcountry') || req.header('x-vercel-ip-country') || ''
-  ).trim().toUpperCase();
-
-  if (
-    ISO_COUNTRY_REGEX.test(proxyCountry) &&
-    proxyCountry !== 'XX' &&
-    proxyCountry !== 'T1'
-  ) {
-    return proxyCountry;
+function sanitizeDeviceId(value) {
+  const cleaned = String(value || '').trim();
+  if (!cleaned || cleaned === 'unknown_device' || !DEVICE_ID_REGEX.test(cleaned)) {
+    return '';
   }
+  return cleaned;
+}
 
-  const ip = sanitizeUserIp(getClientIp(req));
-  if (!ip) return 'XX';
-
-  const cached = ipCountryCache.get(ip);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.country;
+function setCachedIpIntel(ip, intel, ttlMs) {
+  if (ipIntelCache.size >= IP_INTEL_CACHE_MAX) {
+    const oldestKey = ipIntelCache.keys().next().value;
+    if (oldestKey !== undefined) ipIntelCache.delete(oldestKey);
   }
+  ipIntelCache.set(ip, { intel, expiresAt: Date.now() + ttlMs });
+}
 
-  if (typeof fetch !== 'function') return 'XX';
-
+async function fetchJsonWithTimeout(url, timeoutMs = 2500) {
+  if (typeof fetch !== 'function') return null;
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 2500);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(
-      `https://api.country.is/${encodeURIComponent(ip)}`,
-      { signal: controller.signal }
-    );
-    if (response.ok) {
-      const data = await response.json();
-      const code = String(data?.country || '').trim().toUpperCase();
-      if (ISO_COUNTRY_REGEX.test(code) && code !== 'XX' && code !== 'T1') {
-        setCachedIpCountry(ip, code, IP_COUNTRY_TTL_MS);
-        return code;
-      }
-    }
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) return null;
+    return await response.json();
   } catch (_) {
-    // في حال فشل الاستعلام الخارجي نعود للشريحة الاقتصادية بأمان بدون تعطيل المستخدم
+    return null;
   } finally {
-    clearTimeout(timeoutId);
+    clearTimeout(timer);
+  }
+}
+
+// ==========================================
+// فحص الـ VPN / Proxy / Tor / Datacenter + الدولة على السيرفر (مع كاش وFail-Open)
+// ==========================================
+async function inspectIpSecurity(req) {
+  const proxyCountry = sanitizeIsoCountry(
+    req.header('cf-ipcountry') || req.header('x-vercel-ip-country') || ''
+  );
+  const ip = sanitizeUserIp(getClientIp(req));
+
+  if (!ip) {
+    return {
+      ip: 'unknown',
+      country: proxyCountry || 'XX',
+      isVpn: false,
+      isProxy: false,
+      isTor: false,
+      isDatacenter: false,
+      isSuspectedVpn: false,
+      asnOrg: '',
+      source: 'local',
+    };
   }
 
-  setCachedIpCountry(ip, 'XX', IP_COUNTRY_NEG_TTL_MS);
-  return 'XX';
+  const cached = ipIntelCache.get(ip);
+  if (cached && cached.expiresAt > Date.now()) {
+    return {
+      ...cached.intel,
+      country: proxyCountry || cached.intel.country || 'XX',
+    };
+  }
+
+  let intel = null;
+
+  // 1) ProxyCheck.io (إذا أضفت PROXYCHECK_API_KEY في Render Env — دقيق جداً لكشف VPN)
+  const proxyCheckKey = String(process.env.PROXYCHECK_API_KEY || '').trim();
+  if (proxyCheckKey) {
+    const data = await fetchJsonWithTimeout(
+      `https://proxycheck.io/v2/${encodeURIComponent(ip)}?key=${encodeURIComponent(proxyCheckKey)}&vpn=1&asn=1`,
+      2500
+    );
+    const entry = data && typeof data === 'object' ? data[ip] : null;
+    if (entry && typeof entry === 'object') {
+      const typeStr = String(entry.type || '').toLowerCase();
+      const proxyYes = String(entry.proxy || '').toLowerCase() === 'yes';
+      const isTor = typeStr.includes('tor');
+      const isVpn = typeStr.includes('vpn') || (proxyYes && !typeStr.includes('hosting'));
+      const isDatacenter = typeStr.includes('hosting') || typeStr.includes('datacenter');
+      const isProxy = proxyYes;
+      const country = proxyCountry || sanitizeIsoCountry(entry.isocode) || 'XX';
+      intel = {
+        ip,
+        country,
+        isVpn,
+        isProxy,
+        isTor,
+        isDatacenter,
+        isSuspectedVpn: Boolean(isVpn || isProxy || isTor || isDatacenter),
+        asnOrg: String(entry.provider || entry.organisation || '').slice(0, 80),
+        source: 'proxycheck',
+      };
+    }
+  }
+
+  // 2) Fallback تلقائي مجاني عبر HTTPS (ipapi.is — يعمل بدون مفتاح)
+  if (!intel) {
+    const data = await fetchJsonWithTimeout(
+      `https://api.ipapi.is/?q=${encodeURIComponent(ip)}`,
+      2500
+    );
+    if (data && typeof data === 'object' && !data.error) {
+      const isVpn = data.is_vpn === true;
+      const isProxy = data.is_proxy === true;
+      const isTor = data.is_tor === true;
+      const isDatacenter = data.is_datacenter === true;
+      const country = proxyCountry || sanitizeIsoCountry(data.location?.country_code) || 'XX';
+      intel = {
+        ip,
+        country,
+        isVpn,
+        isProxy,
+        isTor,
+        isDatacenter,
+        isSuspectedVpn: Boolean(isVpn || isProxy || isTor || isDatacenter),
+        asnOrg: String(data.asn?.org || data.company?.name || '').slice(0, 80),
+        source: 'ipapi.is',
+      };
+    }
+  }
+
+  // 3) Fallback أخير للدولة فقط (api.country.is) — Fail-Open بدون تعطيل المستخدم البريء
+  if (!intel) {
+    let fallbackCountry = proxyCountry || 'XX';
+    if (fallbackCountry === 'XX') {
+      const cData = await fetchJsonWithTimeout(
+        `https://api.country.is/${encodeURIComponent(ip)}`,
+        2000
+      );
+      fallbackCountry = sanitizeIsoCountry(cData?.country) || 'XX';
+    }
+    intel = {
+      ip,
+      country: fallbackCountry,
+      isVpn: false,
+      isProxy: false,
+      isTor: false,
+      isDatacenter: false,
+      isSuspectedVpn: false,
+      asnOrg: '',
+      source: 'fallback',
+    };
+    setCachedIpIntel(ip, intel, IP_INTEL_NEG_TTL_MS);
+    return intel;
+  }
+
+  setCachedIpIntel(ip, intel, IP_INTEL_TTL_MS);
+  return intel;
 }
 
-function getAdTierForCountry(countryCode) {
-  const code = String(countryCode || '').trim().toUpperCase();
-  if (TIER1_COUNTRIES.has(code)) return AD_TIERS.tier1;
-  if (TIER2_COUNTRIES.has(code)) return AD_TIERS.tier2;
-  return AD_TIERS.tier3;
+// تنظيف وتحليل بصمة الأمان القادمة من تطبيق Flutter (securitySignals + deviceId)
+function parseClientSecurityPayload(body, ipIntel) {
+  const safeBody = body && typeof body === 'object' ? body : {};
+  const clientDeviceId = sanitizeDeviceId(safeBody.deviceId);
+  const raw =
+    safeBody.securitySignals &&
+    typeof safeBody.securitySignals === 'object' &&
+    !Array.isArray(safeBody.securitySignals)
+      ? safeBody.securitySignals
+      : {};
+
+  const clientVpn = Boolean(
+    raw.vpnActive === true ||
+    raw.isVpn === true ||
+    raw.hasVpn === true ||
+    raw.hasVpnInterface === true ||
+    raw.vpnDetected === true ||
+    raw.proxyEnabled === true ||
+    raw.isProxy === true ||
+    raw.hasProxy === true
+  );
+
+  const isRooted = Boolean(
+    raw.isRooted === true ||
+    raw.isJailbroken === true ||
+    raw.rooted === true ||
+    raw.rootDetected === true
+  );
+
+  const isEmulator = Boolean(
+    raw.isEmulator === true ||
+    raw.emulator === true ||
+    raw.isPhysicalDevice === false
+  );
+
+  const detectedIpCountry = sanitizeIsoCountry(
+    raw.detectedIpCountry || raw.ipCountry || ''
+  );
+  const simCountry = sanitizeIsoCountry(
+    raw.simCountry || raw.simCountryIso || raw.carrierCountry || ''
+  );
+  const localeCountry = sanitizeIsoCountry(
+    raw.localeCountry || raw.deviceCountry || ''
+  );
+  const timezone = String(raw.timezone || raw.timeZone || raw.timeZoneName || '')
+    .replace(CONTROL_CHARS_REGEX, '')
+    .trim()
+    .slice(0, 64);
+
+  const serverCountry = ipIntel?.country && ipIntel.country !== 'XX' ? ipIntel.country : '';
+
+  // كشف التعارض بين دولة الـ IP وإشارات الجهاز (الشريحة/المنطقة الزمنية/الدولة المكتشفة)
+  const ipCountryConflict = Boolean(
+    detectedIpCountry && serverCountry && detectedIpCountry !== serverCountry
+  );
+  const simCountryConflict = Boolean(
+    simCountry && serverCountry && simCountry !== serverCountry
+  );
+  const timezoneMismatch = Boolean(
+    raw.timezoneMismatch === true ||
+    raw.countryMismatch === true ||
+    ipCountryConflict ||
+    simCountryConflict
+  );
+
+  const flags = [];
+  if (ipIntel?.isVpn || ipIntel?.isProxy || ipIntel?.isTor) {
+    flags.push('VPN_OR_PROXY_IP');
+  }
+  if (ipIntel?.isDatacenter) {
+    flags.push('DATACENTER_IP');
+  }
+  if (clientVpn) {
+    flags.push('CLIENT_VPN_SIGNAL');
+  }
+  if (isRooted || isEmulator) {
+    flags.push('ROOT_OR_EMULATOR');
+  }
+  if (timezoneMismatch) {
+    flags.push('TIMEZONE_COUNTRY_MISMATCH');
+  }
+
+  const shouldBlockVpn = Boolean(
+    ipIntel?.isVpn ||
+    ipIntel?.isProxy ||
+    ipIntel?.isTor ||
+    clientVpn ||
+    (process.env.BLOCK_DATACENTER_IP === 'true' && ipIntel?.isDatacenter)
+  );
+
+  return {
+    clientDeviceId,
+    clientVpn,
+    isRooted,
+    isEmulator,
+    detectedIpCountry,
+    simCountry,
+    localeCountry,
+    timezone,
+    timezoneMismatch,
+    flags,
+    shouldBlockVpn,
+    snapshot: {
+      clientVpn,
+      isRooted,
+      isEmulator,
+      detectedIpCountry,
+      simCountry,
+      localeCountry,
+      timezone,
+      timezoneMismatch,
+      serverIpVpn: Boolean(ipIntel?.isVpn),
+      serverIpProxy: Boolean(ipIntel?.isProxy),
+      serverIpTor: Boolean(ipIntel?.isTor),
+      serverIpDatacenter: Boolean(ipIntel?.isDatacenter),
+      asnOrg: ipIntel?.asnOrg || '',
+      intelSource: ipIntel?.source || 'local',
+    },
+  };
 }
 
-async function resolveAdTierForRequest(req) {
-  const country = await resolveCountryForRequest(req);
-  const tierConfig = getAdTierForCountry(country);
-  return { country, ...tierConfig };
+function isVpnHardBlocked(uid, security) {
+  if (process.env.ENFORCE_VPN_BLOCK !== 'true') return false;
+  if (uid && VPN_EXEMPT_UIDS.has(uid)) return false;
+  return Boolean(security && security.shouldBlockVpn);
 }
 
 function isValidUid(uid) {
@@ -381,7 +594,7 @@ function pickWeightedIndex(weights) {
 }
 
 // ==========================================
-// دوال التدقيق المالي ومراقبة الـ IP والدولة والـ Chargeback (Ledger & Audit)
+// دوال التدقيق المالي ومراقبة الـ IP والـ VPN والدولة والـ Chargeback
 // ==========================================
 function buildAuditUpdate(
   auditData,
@@ -393,6 +606,8 @@ function buildAuditUpdate(
     unrecoveredDebt = 0,
     ip = null,
     country = null,
+    extraFlags = [],
+    securitySnapshot = null,
   }
 ) {
   const data = auditData || {};
@@ -402,6 +617,12 @@ function buildAuditUpdate(
   const prevCountry = typeof data.lastCountry === 'string' ? data.lastCountry : '';
   const recentCountries = Array.isArray(data.recentCountries) ? data.recentCountries.slice(0, 10) : [];
   const flags = new Set(Array.isArray(data.flags) ? data.flags : []);
+
+  if (Array.isArray(extraFlags)) {
+    for (const f of extraFlags) {
+      if (typeof f === 'string' && f.trim()) flags.add(f.trim());
+    }
+  }
 
   const update = {
     updatedAt: admin.firestore.FieldValue.serverTimestamp(),
@@ -432,8 +653,8 @@ function buildAuditUpdate(
     update.lastActionAt = admin.firestore.FieldValue.serverTimestamp();
   }
 
-  const cleanCountry = String(country || '').trim().toUpperCase();
-  if (ISO_COUNTRY_REGEX.test(cleanCountry) && cleanCountry !== 'XX' && cleanCountry !== 'T1') {
+  const cleanCountry = sanitizeIsoCountry(country);
+  if (cleanCountry) {
     if (!recentCountries.includes(cleanCountry)) {
       recentCountries.unshift(cleanCountry);
       if (recentCountries.length > 10) recentCountries.pop();
@@ -448,6 +669,10 @@ function buildAuditUpdate(
     }
     update.lastCountry = cleanCountry;
     update.recentCountries = recentCountries;
+  }
+
+  if (securitySnapshot && typeof securitySnapshot === 'object') {
+    update.lastSecuritySignals = securitySnapshot;
   }
 
   const prevBreakdown = (data.earnedBreakdown && typeof data.earnedBreakdown === 'object')
@@ -571,6 +796,33 @@ app.get('/health', (req, res) => {
   res.status(200).send('OK');
 });
 
+// فحص الشبكة والـ VPN والدولة عبر السيرفر (للاستخدام الاختياري من التطبيق بدون كشف مفاتيح)
+app.get('/api/check-network', preAuthIpLimiter, async (req, res) => {
+  try {
+    const ipIntel = await inspectIpSecurity(req);
+    return res.status(200).json({
+      success: true,
+      country: ipIntel.country,
+      isVpn: ipIntel.isVpn,
+      isProxy: ipIntel.isProxy,
+      isTor: ipIntel.isTor,
+      isDatacenter: ipIntel.isDatacenter,
+      isSuspectedVpn: ipIntel.isSuspectedVpn,
+    });
+  } catch (err) {
+    console.error('❌ /api/check-network Error:', err);
+    return res.status(200).json({
+      success: true,
+      country: 'XX',
+      isVpn: false,
+      isProxy: false,
+      isTor: false,
+      isDatacenter: false,
+      isSuspectedVpn: false,
+    });
+  }
+});
+
 // ==========================================
 // 0. صفحات سياسة الخصوصية وحذف الحساب (Google Play)
 // ==========================================
@@ -613,17 +865,17 @@ app.get('/privacy-policy', (req, res) => {
     <ul>
       <li><strong>Account Information:</strong> Email address, username, and unique user ID (UID) created through Firebase Authentication / Google Sign-In.</li>
       <li><strong>Device, IP Address, Approximate Location &amp; Anti-Fraud Information:</strong> App-scoped Device ID, IP address and approximate IP-based region/location, basic security signals (such as VPN, proxy, or root/jailbreak detection), and Google Play Integrity / App Check verification tokens strictly to prevent fraud and multi-account abuse.</li>
-      <li><strong>Activity &amp; Rewards Data:</strong> Virtual coin balance, transaction history, daily check-ins, rewarded video progress, completed offerwall transactions, referral codes, and leaderboard ranking.</li>
+      <li><strong>Activity &amp; Rewards Data:</strong> Virtual coin balance, non-monetary in-app VIP gems and VIP status, transaction history, daily check-ins, completed offerwall transactions, referral codes, and leaderboard ranking.</li>
       <li><strong>Redemption &amp; Support Details:</strong> Digital reward codes are delivered directly inside your in-app Inventory; for PayPal rewards, we collect the PayPal email you voluntarily submit, as well as details provided in in-app support tickets.</li>
       <li><strong>Advertising &amp; Diagnostics Data:</strong> Advertising ID (AAID), crash logs, and ad interaction diagnostics collected by our advertising and offerwall partners.</li>
     </ul>
 
     <h2>2. How We Use Your Information</h2>
     <ul>
-      <li>To create and maintain your account and sync your virtual coin balance.</li>
-      <li>To credit virtual coins accurately from rewarded videos, daily activities, referrals, and partner offerwalls.</li>
+      <li>To create and maintain your account and sync your virtual coin balance and in-app VIP status.</li>
+      <li>To credit virtual coins from daily activities, referrals, and partner offerwalls, and non-monetary VIP gems from optional rewarded videos for in-app cosmetic/ad-free perks.</li>
       <li>To process digital reward redemption requests and respond to customer support inquiries.</li>
-      <li>To detect, prevent, and block fraudulent activity, automated bots, and policy violations.</li>
+      <li>To detect, prevent, and block fraudulent activity, VPN/proxy abuse, automated bots, and policy violations.</li>
     </ul>
 
     <h2>3. Third-Party Services</h2>
@@ -687,7 +939,7 @@ app.get('/delete-account', (req, res) => {
     <h2>What Data Is Deleted</h2>
     <ul>
       <li>Your Firebase Authentication account (email and login credentials).</li>
-      <li>Your user profile, username, virtual coin balance, notifications, coin ledger, and activity history.</li>
+      <li>Your user profile, username, virtual coin balance, VIP gems/status, notifications, coin ledger, and activity history.</li>
       <li>In-app support tickets and messages associated with your account.</li>
     </ul>
 
@@ -1221,6 +1473,7 @@ async function fetchLeaderboardCached() {
         rank: idx + 1,
         username: String(data.username || 'Player').slice(0, 30),
         coins: Math.max(0, Number(data.coins || 0)),
+        isVip: data.isVip === true,
       };
     });
 
@@ -1247,7 +1500,7 @@ app.get(
       return res.status(200).json({ success: true, leaderboard: list });
     } catch (err) {
       if (err && err.code === 9) {
-        console.error('❌ Firestore Composite Index missing for /api/leaderboard (isBanned ASC, coins DESC). Create it via Firebase Console link in error:', err.message);
+        console.error('❌ Firestore Composite Index missing for /api/leaderboard (isBanned ASC, coins DESC).');
       } else {
         console.error('❌ /api/leaderboard Error:', err);
       }
@@ -1257,10 +1510,10 @@ app.get(
 );
 
 // ==========================================
-// 3. مسارات التطبيق المحمية (Server-Side + Ledger + IP & Country Audit)
+// 3. مسارات VIP الذهبي والجواهر + إيقاف عملات AdMob القديمة
 // ==========================================
 
-// 📊 إعدادات الفيديو الديناميكية حسب دولة اللاعب (بدون أي قراءة من Firestore)
+// إعدادات الفيديو (تعيد 0 عملات سحب وتوجّه للنظام الجديد الخاص بجواهر VIP)
 app.get(
   '/api/ad-config',
   preAuthIpLimiter,
@@ -1268,30 +1521,34 @@ app.get(
   userApiLimiter,
   async (req, res) => {
     try {
-      const adTier = await resolveAdTierForRequest(req);
+      const ipIntel = await inspectIpSecurity(req);
       return res.status(200).json({
         success: true,
-        country: adTier.country,
-        tier: adTier.tier,
-        rewardCoins: adTier.rewardCoins,
-        maxDailyAds: adTier.maxDailyAds,
-        cooldownSeconds: Math.floor(AD_COOLDOWN_MS / 1000),
+        country: ipIntel.country,
+        tier: 'vip_gems',
+        rewardCoins: 0,
+        vipGemsPerAd: VIP_GEMS_PER_AD,
+        goldVipCostGems: VIP_GOLD_COST_GEMS,
+        maxDailyAds: VIP_DAILY_AD_CAP,
+        cooldownSeconds: Math.floor(VIP_AD_COOLDOWN_MS / 1000),
       });
     } catch (err) {
       console.error('❌ /api/ad-config Error:', err);
       return res.status(200).json({
         success: true,
         country: 'XX',
-        tier: AD_TIERS.tier3.tier,
-        rewardCoins: AD_TIERS.tier3.rewardCoins,
-        maxDailyAds: AD_TIERS.tier3.maxDailyAds,
-        cooldownSeconds: Math.floor(AD_COOLDOWN_MS / 1000),
+        tier: 'vip_gems',
+        rewardCoins: 0,
+        vipGemsPerAd: VIP_GEMS_PER_AD,
+        goldVipCostGems: VIP_GOLD_COST_GEMS,
+        maxDailyAds: VIP_DAILY_AD_CAP,
+        cooldownSeconds: Math.floor(VIP_AD_COOLDOWN_MS / 1000),
       });
     }
   }
 );
 
-// 🎬 مكافأة الفيديوهات (كل 4 دقائق • مكافأة وحد يومي ديناميكي حسب دولة اللاعب لحماية الربحية وAdMob)
+// إيقاف مسار إعلانات العملات القديم نهائياً لحماية حساب AdMob من مخالفات السياسة
 app.post(
   '/api/claim-ad',
   preAuthIpLimiter,
@@ -1299,94 +1556,122 @@ app.post(
   verifyFirebaseToken,
   userApiLimiter,
   async (req, res) => {
+    return res.status(410).json({
+      success: false,
+      error: 'AD_COINS_DISABLED_USE_VIP_GEMS',
+      reward: 0,
+      maxDailyAds: VIP_DAILY_AD_CAP,
+      tier: 'vip_gems',
+    });
+  }
+);
+
+// 💎 إضافة جواهر VIP من إعلان فيديو مكتمل (5 جواهر • حد 15 يومياً • انتظار 3 دقائق • بدون عملات سحب)
+app.post(
+  '/api/vip/claim-gem-ad',
+  preAuthIpLimiter,
+  verifyAppCheck,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
     try {
       const uid = req.uid;
-      const clientIp = getClientIp(req);
-      const adTier = await resolveAdTierForRequest(req);
+      const body = getSafeBody(req);
+      const ipIntel = await inspectIpSecurity(req);
+      const security = parseClientSecurityPayload(body, ipIntel);
+
+      if (isVpnHardBlocked(uid, security)) {
+        return res.status(403).json({ success: false, error: 'VPN_DETECTED' });
+      }
+
       const today = getTodayUtcKey();
       const userRef = db.collection('users').doc(uid);
-      const adRef = userRef.collection('activity').doc('ads');
       const auditRef = userRef.collection('audit').doc('security');
 
       const result = await db.runTransaction(async (t) => {
         const userDoc = await t.get(userRef);
         if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
-        if (userDoc.data()?.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
 
-        const adDoc = await t.get(adRef);
-        const adData = adDoc.exists ? (adDoc.data() || {}) : {};
+        const userData = userDoc.data() || {};
+        if (userData.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
 
-        const prevCount = adData.ads_date === today ? Number(adData.ads_watched || 0) : 0;
-        if (prevCount >= adTier.maxDailyAds) {
+        const prevCount = userData.vipAdsDate === today ? Number(userData.vipDailyAds || 0) : 0;
+        if (prevCount >= VIP_DAILY_AD_CAP) {
           throw {
             status: 429,
             message: 'DAILY_LIMIT_REACHED',
             remainingSeconds: getSecondsUntilUtcMidnight(),
-            maxDailyAds: adTier.maxDailyAds,
-            reward: adTier.rewardCoins,
+            dailyAdsWatched: prevCount,
+            maxDailyAds: VIP_DAILY_AD_CAP,
           };
         }
 
-        if (adData.last_ad_time && typeof adData.last_ad_time.toMillis === 'function') {
-          const elapsedMs = Date.now() - adData.last_ad_time.toMillis();
-          if (elapsedMs < AD_COOLDOWN_MS) {
-            const remainingSeconds = Math.ceil((AD_COOLDOWN_MS - elapsedMs) / 1000);
+        if (userData.lastVipAdAt && typeof userData.lastVipAdAt.toMillis === 'function') {
+          const elapsedMs = Date.now() - userData.lastVipAdAt.toMillis();
+          if (elapsedMs < VIP_AD_COOLDOWN_MS) {
+            const remainingSeconds = Math.ceil((VIP_AD_COOLDOWN_MS - elapsedMs) / 1000);
             throw {
               status: 429,
               message: 'COOLDOWN',
               remainingSeconds,
-              maxDailyAds: adTier.maxDailyAds,
-              reward: adTier.rewardCoins,
+              dailyAdsWatched: prevCount,
+              maxDailyAds: VIP_DAILY_AD_CAP,
             };
           }
         }
+
+        const currentGems = Math.max(0, Number(userData.gems || 0));
+        const newGems = currentGems + VIP_GEMS_PER_AD;
+        const newDailyAds = prevCount + 1;
 
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
           {
-            sourceKey: 'ad',
-            earnedCoins: adTier.rewardCoins,
-            ip: clientIp,
-            country: adTier.country,
+            sourceKey: null,
+            ip: ipIntel.ip,
+            country: ipIntel.country,
+            extraFlags: security.flags,
+            securitySnapshot: security.snapshot,
           }
         );
 
-        const newAdsWatched = prevCount + 1;
-
-        t.update(userRef, {
-          coins: admin.firestore.FieldValue.increment(adTier.rewardCoins),
+        const userUpdate = {
+          gems: newGems,
+          vipAdsDate: today,
+          vipDailyAds: newDailyAds,
+          lastVipAdAt: admin.firestore.FieldValue.serverTimestamp(),
           lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
-        });
+        };
+        if (
+          security.clientDeviceId &&
+          (!userData.deviceId || userData.deviceId === 'unknown_device')
+        ) {
+          userUpdate.deviceId = security.clientDeviceId;
+        }
 
-        t.set(adRef, {
-          ads_watched: newAdsWatched,
-          ads_date: today,
-          last_ad_time: admin.firestore.FieldValue.serverTimestamp(),
-          last_tier: adTier.tier,
-          last_country: adTier.country,
-        }, { merge: true });
-
+        t.update(userRef, userUpdate);
         t.set(auditRef, auditResult.update, { merge: true });
         writeLedgerEntry(t, userRef, {
-          type: 'ad',
-          amount: adTier.rewardCoins,
-          source: 'AdMob',
-          ip: clientIp,
+          type: 'vip_gem_ad',
+          amount: VIP_GEMS_PER_AD,
+          source: 'AdMob_VIP',
+          ip: ipIntel.ip,
           meta: {
-            dailyCount: newAdsWatched,
+            currency: 'gems',
+            dailyCount: newDailyAds,
             date: today,
-            country: adTier.country,
-            tier: adTier.tier,
+            country: ipIntel.country,
           },
         });
 
         return {
-          adsWatched: newAdsWatched,
-          reward: adTier.rewardCoins,
-          maxDailyAds: adTier.maxDailyAds,
-          tier: adTier.tier,
-          country: adTier.country,
+          gemsAdded: VIP_GEMS_PER_AD,
+          gems: newGems,
+          dailyAdsWatched: newDailyAds,
+          maxDailyAds: VIP_DAILY_AD_CAP,
+          cooldownSeconds: Math.floor(VIP_AD_COOLDOWN_MS / 1000),
+          isVip: userData.isVip === true,
         };
       });
 
@@ -1397,15 +1682,90 @@ app.post(
           success: false,
           error: err.message,
           remainingSeconds: err.remainingSeconds || 0,
-          ...(err.maxDailyAds ? { maxDailyAds: err.maxDailyAds } : {}),
-          ...(err.reward ? { reward: err.reward } : {}),
+          ...(err.dailyAdsWatched !== undefined ? { dailyAdsWatched: err.dailyAdsWatched } : {}),
+          ...(err.maxDailyAds !== undefined ? { maxDailyAds: err.maxDailyAds } : {}),
         });
       }
-      console.error('❌ /api/claim-ad Error:', err);
+      console.error('❌ /api/vip/claim-gem-ad Error:', err);
       return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
     }
   }
 );
+
+// 👑 تفعيل عضوية VIP الذهبي مقابل 5,000 جوهرة داخل Transaction ذرية
+app.post(
+  '/api/vip/unlock',
+  preAuthIpLimiter,
+  verifyAppCheck,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
+    try {
+      const uid = req.uid;
+      const clientIp = getClientIp(req);
+      const userRef = db.collection('users').doc(uid);
+
+      const result = await db.runTransaction(async (t) => {
+        const userDoc = await t.get(userRef);
+        if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
+
+        const userData = userDoc.data() || {};
+        if (userData.isBanned === true) throw { status: 403, message: 'USER_BANNED' };
+        if (userData.isVip === true) throw { status: 400, message: 'ALREADY_VIP' };
+
+        const currentGems = Math.max(0, Number(userData.gems || 0));
+        if (currentGems < VIP_GOLD_COST_GEMS) {
+          throw {
+            status: 400,
+            message: 'INSUFFICIENT_GEMS',
+            gems: currentGems,
+            required: VIP_GOLD_COST_GEMS,
+          };
+        }
+
+        const remainingGems = currentGems - VIP_GOLD_COST_GEMS;
+
+        t.update(userRef, {
+          gems: remainingGems,
+          isVip: true,
+          vipActivatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        writeLedgerEntry(t, userRef, {
+          type: 'vip_unlock',
+          amount: -VIP_GOLD_COST_GEMS,
+          source: 'GoldVIP',
+          ip: clientIp,
+          meta: { currency: 'gems' },
+        });
+
+        return {
+          isVip: true,
+          gems: remainingGems,
+        };
+      });
+
+      leaderboardCache = null;
+      return res.status(200).json({ success: true, ...result });
+    } catch (err) {
+      if (err && err.status) {
+        return res.status(err.status).json({
+          success: false,
+          error: err.message,
+          ...(err.gems !== undefined ? { gems: err.gems } : {}),
+          ...(err.required !== undefined ? { required: err.required } : {}),
+        });
+      }
+      console.error('❌ /api/vip/unlock Error:', err);
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
+    }
+  }
+);
+
+// ==========================================
+// 4. مسارات التطبيق المحمية (Server-Side + VPN Audit + Ledger)
+// ==========================================
 
 // 🎡 عجلة الحظ اليومية (كل 24 ساعة • اختيار الجائزة على السيرفر)
 app.post(
@@ -1417,8 +1777,14 @@ app.post(
   async (req, res) => {
     try {
       const uid = req.uid;
-      const clientIp = getClientIp(req);
-      const country = await resolveCountryForRequest(req);
+      const body = getSafeBody(req);
+      const ipIntel = await inspectIpSecurity(req);
+      const security = parseClientSecurityPayload(body, ipIntel);
+
+      if (isVpnHardBlocked(uid, security)) {
+        return res.status(403).json({ success: false, error: 'VPN_DETECTED' });
+      }
+
       const userRef = db.collection('users').doc(uid);
       const wheelRef = userRef.collection('activity').doc('wheel');
       const auditRef = userRef.collection('audit').doc('security');
@@ -1445,7 +1811,14 @@ app.post(
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
-          { sourceKey: 'wheel', earnedCoins: reward, ip: clientIp, country }
+          {
+            sourceKey: 'wheel',
+            earnedCoins: reward,
+            ip: ipIntel.ip,
+            country: ipIntel.country,
+            extraFlags: security.flags,
+            securitySnapshot: security.snapshot,
+          }
         );
 
         t.update(userRef, {
@@ -1463,8 +1836,8 @@ app.post(
           type: 'wheel',
           amount: reward,
           source: 'LuckyWheel',
-          ip: clientIp,
-          meta: { country },
+          ip: ipIntel.ip,
+          meta: { country: ipIntel.country },
         });
 
         return { prizeIndex, reward };
@@ -1495,8 +1868,14 @@ app.post(
   async (req, res) => {
     try {
       const uid = req.uid;
-      const clientIp = getClientIp(req);
-      const country = await resolveCountryForRequest(req);
+      const body = getSafeBody(req);
+      const ipIntel = await inspectIpSecurity(req);
+      const security = parseClientSecurityPayload(body, ipIntel);
+
+      if (isVpnHardBlocked(uid, security)) {
+        return res.status(403).json({ success: false, error: 'VPN_DETECTED' });
+      }
+
       const userRef = db.collection('users').doc(uid);
       const scratchRef = userRef.collection('activity').doc('scratch');
       const auditRef = userRef.collection('audit').doc('security');
@@ -1523,7 +1902,14 @@ app.post(
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
-          { sourceKey: 'scratch', earnedCoins: reward, ip: clientIp, country }
+          {
+            sourceKey: 'scratch',
+            earnedCoins: reward,
+            ip: ipIntel.ip,
+            country: ipIntel.country,
+            extraFlags: security.flags,
+            securitySnapshot: security.snapshot,
+          }
         );
 
         t.update(userRef, {
@@ -1541,8 +1927,8 @@ app.post(
           type: 'scratch',
           amount: reward,
           source: 'LuckyCard',
-          ip: clientIp,
-          meta: { country },
+          ip: ipIntel.ip,
+          meta: { country: ipIntel.country },
         });
 
         return { reward };
@@ -1573,9 +1959,14 @@ app.post(
   async (req, res) => {
     try {
       const uid = req.uid;
-      const clientIp = getClientIp(req);
-      const country = await resolveCountryForRequest(req);
       const body = getSafeBody(req);
+      const ipIntel = await inspectIpSecurity(req);
+      const security = parseClientSecurityPayload(body, ipIntel);
+
+      if (isVpnHardBlocked(uid, security)) {
+        return res.status(403).json({ success: false, error: 'VPN_DETECTED' });
+      }
+
       const type = String(body.type || '').trim();
       const today = getTodayUtcKey();
 
@@ -1618,7 +2009,14 @@ app.post(
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
-          { sourceKey: 'challenge', earnedCoins: reward, ip: clientIp, country }
+          {
+            sourceKey: 'challenge',
+            earnedCoins: reward,
+            ip: ipIntel.ip,
+            country: ipIntel.country,
+            extraFlags: security.flags,
+            securitySnapshot: security.snapshot,
+          }
         );
 
         t.update(userRef, {
@@ -1632,8 +2030,8 @@ app.post(
           type: `challenge_${type}`,
           amount: reward,
           source: 'GamingChallenge',
-          ip: clientIp,
-          meta: { country },
+          ip: ipIntel.ip,
+          meta: { country: ipIntel.country },
         });
 
         return { reward };
@@ -1650,7 +2048,7 @@ app.post(
   }
 );
 
-// 🤝 تطبيق كود الإحالة (محمي ضد تكرار حذف الحساب بـ uid + email + deviceId)
+// 🤝 تطبيق كود الإحالة (محمي ضد تكرار حذف الحساب بـ uid + email + deviceId + فحص VPN)
 app.post(
   '/api/apply-referral',
   preAuthIpLimiter,
@@ -1660,9 +2058,14 @@ app.post(
   async (req, res) => {
     try {
       const uid = req.uid;
-      const clientIp = getClientIp(req);
-      const country = await resolveCountryForRequest(req);
       const body = getSafeBody(req);
+      const ipIntel = await inspectIpSecurity(req);
+      const security = parseClientSecurityPayload(body, ipIntel);
+
+      if (isVpnHardBlocked(uid, security)) {
+        return res.status(403).json({ success: false, error: 'VPN_DETECTED' });
+      }
+
       const inputCode = String(body.code || '').trim().toUpperCase();
       if (!/^[A-Z0-9_-]{4,32}$/.test(inputCode)) {
         return res.status(400).json({ success: false, error: 'INVALID_CODE' });
@@ -1692,11 +2095,11 @@ app.post(
           if (emailClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
         }
 
-        const rawDeviceId = String(userData.deviceId || '').trim();
-        const deviceClaimRef =
-          rawDeviceId && rawDeviceId !== 'unknown_device'
-            ? db.collection('referral_claims').doc(`dev_${sha256(rawDeviceId)}`)
-            : null;
+        const storedDeviceId = sanitizeDeviceId(userData.deviceId);
+        const effectiveDeviceId = storedDeviceId || security.clientDeviceId;
+        const deviceClaimRef = effectiveDeviceId
+          ? db.collection('referral_claims').doc(`dev_${sha256(effectiveDeviceId)}`)
+          : null;
 
         if (deviceClaimRef) {
           const deviceClaimDoc = await t.get(deviceClaimRef);
@@ -1717,9 +2120,21 @@ app.post(
           t.get(referrerAuditRef),
         ]);
 
+        const extraFlags = [...security.flags];
+        if (storedDeviceId && security.clientDeviceId && storedDeviceId !== security.clientDeviceId) {
+          extraFlags.push('DEVICE_ID_MISMATCH');
+        }
+
         const userAuditResult = buildAuditUpdate(
           userAuditDoc.exists ? userAuditDoc.data() : {},
-          { sourceKey: 'referral', earnedCoins: 100, ip: clientIp, country }
+          {
+            sourceKey: 'referral',
+            earnedCoins: 100,
+            ip: ipIntel.ip,
+            country: ipIntel.country,
+            extraFlags,
+            securitySnapshot: security.snapshot,
+          }
         );
         const referrerAuditResult = buildAuditUpdate(
           referrerAuditDoc.exists ? referrerAuditDoc.data() : {},
@@ -1730,8 +2145,8 @@ app.post(
           uid,
           referrerUid: referrerDoc.id,
           code: inputCode,
-          ip: clientIp,
-          country,
+          ip: ipIntel.ip,
+          country: ipIntel.country,
           createdAt: admin.firestore.FieldValue.serverTimestamp(),
         };
 
@@ -1739,11 +2154,16 @@ app.post(
         if (emailClaimRef) t.set(emailClaimRef, claimMeta);
         if (deviceClaimRef) t.set(deviceClaimRef, claimMeta);
 
-        t.update(userRef, {
+        const userUpdate = {
           coins: admin.firestore.FieldValue.increment(100),
           hasUsedReferral: true,
           lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
-        });
+        };
+        if (!storedDeviceId && security.clientDeviceId) {
+          userUpdate.deviceId = security.clientDeviceId;
+        }
+
+        t.update(userRef, userUpdate);
 
         t.update(referrerDoc.ref, {
           coins: admin.firestore.FieldValue.increment(50),
@@ -1757,14 +2177,14 @@ app.post(
           type: 'referral_bonus',
           amount: 100,
           source: 'Referral',
-          ip: clientIp,
-          meta: { referrerUid: referrerDoc.id, code: inputCode, country },
+          ip: ipIntel.ip,
+          meta: { referrerUid: referrerDoc.id, code: inputCode, country: ipIntel.country },
         });
         writeLedgerEntry(t, referrerDoc.ref, {
           type: 'referral_reward',
           amount: 50,
           source: 'Referral',
-          ip: clientIp,
+          ip: ipIntel.ip,
           meta: { referredUid: uid, code: inputCode },
         });
       });
@@ -1780,7 +2200,7 @@ app.post(
   }
 );
 
-// 💳 سحب الجوائز عبر السيرفر + إنشاء تقرير تدقيق فوري في redemption_audits/{requestId}
+// 💳 سحب الجوائز عبر السيرفر + أولوية VIP + تقرير تدقيق شامل (VPN & Security Signals)
 app.post(
   '/api/redeem',
   preAuthIpLimiter,
@@ -1790,11 +2210,15 @@ app.post(
   async (req, res) => {
     try {
       const uid = req.uid;
-      const clientIp = getClientIp(req);
-      const country = await resolveCountryForRequest(req);
       const body = getSafeBody(req);
-      const rewardId = String(body.rewardId || '').trim();
+      const ipIntel = await inspectIpSecurity(req);
+      const security = parseClientSecurityPayload(body, ipIntel);
 
+      if (isVpnHardBlocked(uid, security)) {
+        return res.status(403).json({ success: false, error: 'VPN_DETECTED' });
+      }
+
+      const rewardId = String(body.rewardId || '').trim();
       if (!Object.prototype.hasOwnProperty.call(REWARDS_CATALOG, rewardId)) {
         return res.status(400).json({ success: false, error: 'INVALID_REWARD' });
       }
@@ -1854,19 +2278,24 @@ app.post(
       const reqRef = db.collection('redemption_requests').doc(requestId);
       const redemptionAuditRef = db.collection('redemption_audits').doc(requestId);
 
-      // فحص تعدد الحسابات على نفس deviceId
+      // فحص تعدد الحسابات على نفس deviceId (سواء المخزّن أو القادم مع الطلب)
       let sameDeviceUsersCount = 1;
       try {
         const preUserDoc = await userRef.get();
-        const rawDevId = String(preUserDoc.data()?.deviceId || '').trim();
-        if (rawDevId && rawDevId !== 'unknown_device') {
+        const storedDevId = sanitizeDeviceId(preUserDoc.data()?.deviceId);
+        const deviceIdsToCheck = Array.from(
+          new Set([storedDevId, security.clientDeviceId].filter(Boolean))
+        );
+        const uniqueUids = new Set([uid]);
+        for (const devId of deviceIdsToCheck) {
           const sameDevSnap = await db
             .collection('users')
-            .where('deviceId', '==', rawDevId)
+            .where('deviceId', '==', devId)
             .limit(5)
             .get();
-          sameDeviceUsersCount = sameDevSnap.size;
+          sameDevSnap.docs.forEach((doc) => uniqueUids.add(doc.id));
         }
+        sameDeviceUsersCount = uniqueUids.size;
       } catch (_) {}
 
       await db.runTransaction(async (t) => {
@@ -1881,10 +2310,25 @@ app.post(
           throw { status: 400, message: 'INSUFFICIENT_COINS' };
         }
 
+        const isVip = userData.isVip === true;
+        const priority = isVip ? 'vip' : 'normal';
+        const storedDeviceId = sanitizeDeviceId(userData.deviceId);
+        const extraFlags = [...security.flags];
+        if (storedDeviceId && security.clientDeviceId && storedDeviceId !== security.clientDeviceId) {
+          extraFlags.push('DEVICE_ID_MISMATCH');
+        }
+
         const auditDoc = await t.get(auditRef);
         const auditResult = buildAuditUpdate(
           auditDoc.exists ? auditDoc.data() : {},
-          { sourceKey: null, redeemedCoins: reward.cost, ip: clientIp, country }
+          {
+            sourceKey: null,
+            redeemedCoins: reward.cost,
+            ip: ipIntel.ip,
+            country: ipIntel.country,
+            extraFlags,
+            securitySnapshot: security.snapshot,
+          }
         );
 
         const riskFlags = new Set(auditResult.flags);
@@ -1903,17 +2347,26 @@ app.post(
           flagList.includes('SHARED_PAYOUT_ACCOUNT') ||
           flagList.includes('MULTI_ACCOUNT_DEVICE') ||
           flagList.includes('BALANCE_MISMATCH') ||
-          flagList.includes('RAPID_COUNTRY_SWITCH')
+          flagList.includes('RAPID_COUNTRY_SWITCH') ||
+          flagList.includes('VPN_OR_PROXY_IP') ||
+          flagList.includes('CLIENT_VPN_SIGNAL') ||
+          flagList.includes('ROOT_OR_EMULATOR') ||
+          flagList.includes('DEVICE_ID_MISMATCH')
         ) {
           riskLevel = 'HIGH';
         } else if (flagList.length > 0) {
           riskLevel = 'MEDIUM';
         }
 
-        t.update(userRef, {
+        const userUpdate = {
           coins: serverCoins - reward.cost,
           lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
-        });
+        };
+        if (!storedDeviceId && security.clientDeviceId) {
+          userUpdate.deviceId = security.clientDeviceId;
+        }
+
+        t.update(userRef, userUpdate);
 
         t.set(reqRef, {
           userId: uid,
@@ -1925,6 +2378,8 @@ app.post(
           cost: reward.cost,
           accountInfo,
           accountInfoNormalized: normalizedAccountKey,
+          isVip,
+          priority,
           riskLevel,
           status: 'pending',
           redemptionCode: 'Pending',
@@ -1936,21 +2391,25 @@ app.post(
           type: 'redeem',
           amount: -reward.cost,
           source: rewardId,
-          ip: clientIp,
-          meta: { requestId, accountInfo, country },
+          ip: ipIntel.ip,
+          meta: { requestId, accountInfo, country: ipIntel.country, isVip, priority },
         });
 
         t.set(redemptionAuditRef, {
           requestId,
           userId: uid,
           userEmail: req.userEmail || 'Unknown',
-          deviceId: String(userData.deviceId || 'unknown_device'),
+          deviceId: storedDeviceId || security.clientDeviceId || 'unknown_device',
+          clientDeviceId: security.clientDeviceId || '',
           rewardId,
           cost: reward.cost,
           accountInfo,
-          requestIp: clientIp,
-          requestCountry: country,
+          isVip,
+          priority,
+          requestIp: ipIntel.ip,
+          requestCountry: ipIntel.country,
           recentCountries: auditResult.recentCountries,
+          securitySignals: security.snapshot,
           riskLevel,
           riskFlags: flagList,
           sharedAccountUsers,
