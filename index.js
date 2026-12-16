@@ -51,8 +51,10 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT) {
 const db = admin.firestore();
 
 const MAX_SINGLE_REWARD = 500000;
-const MIN_OFFER_COINS_FOR_CHALLENGE = 20;       // حد أدنى لقيمة العرض ليُحتسب في تحدي الـ 5 عروض
+const MIN_OFFER_COINS_FOR_CHALLENGE = 100;      // حد أدنى 100 عملة للعرض (500+ قبل منح مكافأة 300)
 const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;  // 24 ساعة للعجلة والبطاقة
+const MAX_REFERRALS_PER_DAY = 10;               // أقصى عدد إحالات يكسب منها صاحب الكود يومياً
+const MAX_REFERRAL_CLAIMS_PER_IP_DAY = 2;       // أقصى عدد استخدام لأكواد الإحالة من نفس الـ IP يومياً
 
 // ثوابت نظام الجواهر وعضوية VIP الذهبي (مفصولة كلياً عن عملات السحب لحماية AdMob)
 const VIP_GEMS_PER_AD = 5;
@@ -1340,6 +1342,12 @@ async function handleMooffersPostback(req, res) {
       getNonMacroParam(req, 'is_test').toLowerCase() === 'true' ||
       getNonMacroParam(req, 'traffic_mode').toLowerCase() === 'test';
 
+    // منع إضافة عملات حقيقية عند إرسال Postback تجريبي من لوحة Mooffers
+    if (isTest && process.env.ALLOW_MOOFFERS_TEST_CREDITS !== 'true') {
+      console.log(`🧪 [TEST] Mooffers test postback verified and ignored for user ${uid || 'unknown'}`);
+      return res.status(200).json({ success: true, ignored: 'TEST_MODE' });
+    }
+
     const conversionId =
       getNonMacroParam(
         req,
@@ -1840,7 +1848,11 @@ app.post(
           meta: { country: ipIntel.country },
         });
 
-        return { prizeIndex, reward };
+        return {
+          prizeIndex,
+          reward,
+          remainingSeconds: Math.floor(DAILY_COOLDOWN_MS / 1000),
+        };
       });
 
       return res.status(200).json({ success: true, ...result });
@@ -1931,7 +1943,10 @@ app.post(
           meta: { country: ipIntel.country },
         });
 
-        return { reward };
+        return {
+          reward,
+          remainingSeconds: Math.floor(DAILY_COOLDOWN_MS / 1000),
+        };
       });
 
       return res.status(200).json({ success: true, ...result });
@@ -2048,7 +2063,7 @@ app.post(
   }
 );
 
-// 🤝 تطبيق كود الإحالة (محمي ضد تكرار حذف الحساب بـ uid + email + deviceId + فحص VPN)
+// 🤝 تطبيق كود الإحالة (محمي بـ uid + email + deviceId + IP + حد يومي + منع إحالة نفس الجهاز/الشبكة)
 app.post(
   '/api/apply-referral',
   preAuthIpLimiter,
@@ -2071,11 +2086,16 @@ app.post(
         return res.status(400).json({ success: false, error: 'INVALID_CODE' });
       }
 
+      const today = getTodayUtcKey();
       const userRef = db.collection('users').doc(uid);
       const userAuditRef = userRef.collection('audit').doc('security');
       const uidClaimRef = db.collection('referral_claims').doc(`uid_${sanitizeDocId(uid, 128)}`);
       const emailClaimRef = req.userEmail
         ? db.collection('referral_claims').doc(`email_${sha256(req.userEmail)}`)
+        : null;
+      const validIp = ipIntel.ip && ipIntel.ip !== 'unknown' ? ipIntel.ip : '';
+      const ipDailyClaimRef = validIp
+        ? db.collection('referral_claims').doc(`ip_${sha256(validIp)}_${today}`)
         : null;
 
       await db.runTransaction(async (t) => {
@@ -2087,6 +2107,16 @@ app.post(
         if (userData.hasUsedReferral === true) throw { status: 400, message: 'ALREADY_USED' };
         if (userData.referralCode === inputCode) throw { status: 400, message: 'SELF_REFERRAL' };
 
+        const storedDeviceId = sanitizeDeviceId(userData.deviceId);
+        const effectiveDeviceId = storedDeviceId || security.clientDeviceId;
+        if (!effectiveDeviceId) {
+          throw { status: 400, message: 'INVALID_DEVICE' };
+        }
+
+        const deviceClaimRef = db
+          .collection('referral_claims')
+          .doc(`dev_${sha256(effectiveDeviceId)}`);
+
         const uidClaimDoc = await t.get(uidClaimRef);
         if (uidClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
 
@@ -2095,15 +2125,18 @@ app.post(
           if (emailClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
         }
 
-        const storedDeviceId = sanitizeDeviceId(userData.deviceId);
-        const effectiveDeviceId = storedDeviceId || security.clientDeviceId;
-        const deviceClaimRef = effectiveDeviceId
-          ? db.collection('referral_claims').doc(`dev_${sha256(effectiveDeviceId)}`)
-          : null;
+        const deviceClaimDoc = await t.get(deviceClaimRef);
+        if (deviceClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
 
-        if (deviceClaimRef) {
-          const deviceClaimDoc = await t.get(deviceClaimRef);
-          if (deviceClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
+        let prevIpDayCount = 0;
+        if (ipDailyClaimRef) {
+          const ipClaimDoc = await t.get(ipDailyClaimRef);
+          if (ipClaimDoc.exists) {
+            prevIpDayCount = Number(ipClaimDoc.data()?.count || 0);
+            if (prevIpDayCount >= MAX_REFERRAL_CLAIMS_PER_IP_DAY) {
+              throw { status: 429, message: 'IP_REFERRAL_LIMIT' };
+            }
+          }
         }
 
         const refQuery = db.collection('users').where('referralCode', '==', inputCode).limit(1);
@@ -2111,14 +2144,38 @@ app.post(
         if (refSnap.empty) throw { status: 404, message: 'CODE_NOT_FOUND' };
 
         const referrerDoc = refSnap.docs[0];
+        const referrerData = referrerDoc.data() || {};
         if (referrerDoc.id === uid) throw { status: 400, message: 'SELF_REFERRAL' };
-        if (referrerDoc.data()?.isBanned === true) throw { status: 400, message: 'INVALID_CODE' };
+        if (referrerData.isBanned === true) throw { status: 400, message: 'INVALID_CODE' };
+
+        // منع إحالة نفس الجهاز الخاص بصاحب الكود
+        const referrerDeviceId = sanitizeDeviceId(referrerData.deviceId);
+        if (referrerDeviceId && referrerDeviceId === effectiveDeviceId) {
+          throw { status: 400, message: 'SELF_REFERRAL' };
+        }
+
+        // حد يومي لإحالات صاحب الكود
+        const prevRefDailyCount =
+          referrerData.referralDailyDate === today
+            ? Number(referrerData.referralDailyCount || 0)
+            : 0;
+        if (prevRefDailyCount >= MAX_REFERRALS_PER_DAY) {
+          throw { status: 429, message: 'REFERRER_DAILY_LIMIT' };
+        }
 
         const referrerAuditRef = referrerDoc.ref.collection('audit').doc('security');
         const [userAuditDoc, referrerAuditDoc] = await Promise.all([
           t.get(userAuditRef),
           t.get(referrerAuditRef),
         ]);
+
+        // منع إحالة نفس عنوان الـ IP الخاص بصاحب الكود
+        const referrerLastIp = referrerAuditDoc.exists
+          ? String(referrerAuditDoc.data()?.lastIp || '')
+          : '';
+        if (validIp && referrerLastIp && referrerLastIp === validIp) {
+          throw { status: 400, message: 'SELF_REFERRAL' };
+        }
 
         const extraFlags = [...security.flags];
         if (storedDeviceId && security.clientDeviceId && storedDeviceId !== security.clientDeviceId) {
@@ -2152,7 +2209,14 @@ app.post(
 
         t.set(uidClaimRef, claimMeta);
         if (emailClaimRef) t.set(emailClaimRef, claimMeta);
-        if (deviceClaimRef) t.set(deviceClaimRef, claimMeta);
+        t.set(deviceClaimRef, claimMeta);
+        if (ipDailyClaimRef) {
+          t.set(ipDailyClaimRef, {
+            count: prevIpDayCount + 1,
+            lastUid: uid,
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          }, { merge: true });
+        }
 
         const userUpdate = {
           coins: admin.firestore.FieldValue.increment(100),
@@ -2167,6 +2231,8 @@ app.post(
 
         t.update(referrerDoc.ref, {
           coins: admin.firestore.FieldValue.increment(50),
+          referralDailyDate: today,
+          referralDailyCount: prevRefDailyCount + 1,
           lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
         });
 
@@ -2336,7 +2402,7 @@ app.post(
         if (sameDeviceUsersCount > 1) riskFlags.add('MULTI_ACCOUNT_DEVICE');
 
         const netEarned = Math.max(0, auditResult.totalEarned - auditResult.chargebackCoins);
-        if (auditResult.totalEarned > 0 && auditResult.totalRedeemed > netEarned + 100) {
+        if (auditResult.totalRedeemed > netEarned + 100) {
           riskFlags.add('BALANCE_MISMATCH');
         }
 
