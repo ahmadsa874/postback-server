@@ -51,16 +51,17 @@ if (process.env.FIREBASE_SERVICE_ACCOUNT) {
 const db = admin.firestore();
 
 const MAX_SINGLE_REWARD = 500000;
-const MIN_OFFER_COINS_FOR_CHALLENGE = 100;      // حد أدنى 100 عملة للعرض (500+ قبل منح مكافأة 300)
-const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;  // 24 ساعة للعجلة والبطاقة
-const MAX_REFERRALS_PER_DAY = 10;               // أقصى عدد إحالات يكسب منها صاحب الكود يومياً
-const MAX_REFERRAL_CLAIMS_PER_IP_DAY = 2;       // أقصى عدد استخدام لأكواد الإحالة من نفس الـ IP يومياً
+const MIN_OFFER_COINS_FOR_CHALLENGE = 100;             // حد أدنى 100 عملة للعرض (500+ قبل منح مكافأة 300)
+const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;         // 24 ساعة للعجلة والبطاقة
+const SUPPORT_TICKET_COOLDOWN_MS = 24 * 60 * 60 * 1000; // مهلة 24 ساعة بين تذاكر الدعم حتى بعد الإغلاق
+const MAX_REFERRALS_PER_DAY = 10;                      // أقصى عدد إحالات يكسب منها صاحب الكود يومياً
+const MAX_REFERRAL_CLAIMS_PER_IP_DAY = 2;              // أقصى عدد استخدام لأكواد الإحالة من نفس الـ IP يومياً
 
 // ثوابت نظام الجواهر وعضوية VIP الذهبي (مفصولة كلياً عن عملات السحب لحماية AdMob)
 const VIP_GEMS_PER_AD = 5;
 const VIP_GOLD_COST_GEMS = 5000;
 const VIP_DAILY_AD_CAP = 15;
-const VIP_AD_COOLDOWN_MS = 3 * 60 * 1000;       // 3 دقائق (180 ثانية)
+const VIP_AD_COOLDOWN_MS = 3 * 60 * 1000;              // 3 دقائق (180 ثانية)
 
 // قائمة UIDs مستثناة من حظر الـ VPN (مفيدة لحساب المطوّر أثناء الاختبار عبر Render Env)
 const VPN_EXEMPT_UIDS = new Set(
@@ -73,8 +74,8 @@ const VPN_EXEMPT_UIDS = new Set(
 // ذاكرة مؤقتة آمنة لتخزين فحص الـ IP (الدولة + كشف VPN/Proxy/Tor/Datacenter)
 const ipIntelCache = new Map();
 const IP_INTEL_CACHE_MAX = 5000;
-const IP_INTEL_TTL_MS = 60 * 60 * 1000;         // ساعة واحدة للنتائج الناجحة
-const IP_INTEL_NEG_TTL_MS = 10 * 60 * 1000;     // 10 دقائق عند فشل الاستعلام الخارجي
+const IP_INTEL_TTL_MS = 60 * 60 * 1000;                // ساعة واحدة للنتائج الناجحة
+const IP_INTEL_NEG_TTL_MS = 10 * 60 * 1000;            // 10 دقائق عند فشل الاستعلام الخارجي
 
 // جوائز واحتمالات عجلة الحظ (مجموع الأوزان = 10000)
 const WHEEL_PRIZES = [2, 5, 8, 15, 25, 50, 100, 500];
@@ -132,6 +133,7 @@ const userApiLimiter = rateLimit({
 });
 
 const CONTROL_CHARS_REGEX = /[\x00-\x1F\x7F]+/g;
+const MESSAGE_CONTROL_CHARS_REGEX = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]+/g;
 const UNREPLACED_MACRO_REGEX = /^(\{\{?[a-zA-Z0-9_.-]+\}?\}|\[[a-zA-Z0-9_.-]+\]|%[a-zA-Z0-9_.-]+%)$/;
 const ISO_COUNTRY_REGEX = /^[A-Z]{2}$/;
 const DEVICE_ID_REGEX = /^[a-zA-Z0-9_-]{8,128}$/;
@@ -885,7 +887,7 @@ app.get('/privacy-policy', (req, res) => {
     <ul>
       <li><strong>Google Firebase</strong> (Authentication, Cloud Firestore, App Check): <a href="https://firebase.google.com/support/privacy" target="_blank" rel="noopener">Firebase Privacy Policy</a></li>
       <li><strong>Google AdMob</strong> (Rewarded &amp; Banner Advertising): <a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Google Privacy Policy</a></li>
-      <li><strong>Partner Offerwalls (UPWALL, AdMantum &amp; Mooffers):</strong> Receive your anonymized App User ID to track completed offers and surveys and credit your virtual coin balance via secure server-to-server postbacks.</li>
+      <li><strong>Partner Offerwalls (UPWALL, Mooffers &amp; Torox):</strong> Receive your anonymized App User ID to track completed offers and surveys and credit your virtual coin balance via secure server-to-server postbacks.</li>
     </ul>
 
     <h2>4. Data Security &amp; Retention</h2>
@@ -2500,6 +2502,181 @@ app.post(
         return res.status(err.status).json({ success: false, error: err.message });
       }
       console.error('❌ /api/redeem Error:', err);
+      return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
+    }
+  }
+);
+
+// 🎫 إنشاء تذكرة دعم عبر السيرفر (تذكرة مفتوحة واحدة كحد أقصى + مهلة 24 ساعة حتى بعد الإغلاق)
+app.post(
+  '/api/support/create-ticket',
+  preAuthIpLimiter,
+  verifyAppCheck,
+  verifyFirebaseToken,
+  userApiLimiter,
+  async (req, res) => {
+    try {
+      const uid = req.uid;
+      const body = getSafeBody(req);
+
+      const rawSubject = String(body.subject || '')
+        .replace(CONTROL_CHARS_REGEX, ' ')
+        .trim();
+      const rawMessage = String(body.message || '')
+        .replace(MESSAGE_CONTROL_CHARS_REGEX, '')
+        .trim();
+
+      if (
+        rawSubject.length < 3 ||
+        rawSubject.length > 150 ||
+        rawMessage.length < 3 ||
+        rawMessage.length > 2000
+      ) {
+        return res.status(400).json({ success: false, error: 'INVALID_INPUT' });
+      }
+
+      const userRef = db.collection('users').doc(uid);
+      const supportActivityRef = userRef.collection('activity').doc('support');
+      const userTicketsQuery = db
+        .collection('support_tickets')
+        .where('userId', '==', uid)
+        .limit(30);
+
+      const result = await db.runTransaction(async (t) => {
+        const [userDoc, supportDoc, ticketsSnap] = await Promise.all([
+          t.get(userRef),
+          t.get(supportActivityRef),
+          t.get(userTicketsQuery),
+        ]);
+
+        if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
+        const userData = userDoc.data() || {};
+        if (userData.isBanned === true) {
+          throw { status: 403, message: 'USER_BANNED' };
+        }
+
+        const supportData = supportDoc.exists ? (supportDoc.data() || {}) : {};
+        const seenIds = new Set();
+        let latestTicketCreatedMs = 0;
+
+        // 1) منع فتح تذكرة جديدة طالما توجد تذكرة غير مغلقة
+        for (const doc of ticketsSnap.docs) {
+          seenIds.add(doc.id);
+          const data = doc.data() || {};
+          if (data.status !== 'Closed') {
+            throw {
+              status: 409,
+              message: 'OPEN_TICKET_EXISTS',
+              activeTicketId: doc.id,
+            };
+          }
+          if (data.createdAt && typeof data.createdAt.toMillis === 'function') {
+            latestTicketCreatedMs = Math.max(
+              latestTicketCreatedMs,
+              data.createdAt.toMillis()
+            );
+          }
+        }
+
+        if (
+          typeof supportData.lastTicketId === 'string' &&
+          supportData.lastTicketId &&
+          !seenIds.has(supportData.lastTicketId)
+        ) {
+          const lastTicketDoc = await t.get(
+            db.collection('support_tickets').doc(supportData.lastTicketId)
+          );
+          if (lastTicketDoc.exists && lastTicketDoc.data()?.status !== 'Closed') {
+            throw {
+              status: 409,
+              message: 'OPEN_TICKET_EXISTS',
+              activeTicketId: lastTicketDoc.id,
+            };
+          }
+        }
+
+        // 2) فرض مهلة 24 ساعة منذ آخر تذكرة أُنشئت (حتى لو أغلقها المستخدم فوراً)
+        let lastTicketMs = latestTicketCreatedMs;
+        if (
+          supportData.lastTicketAt &&
+          typeof supportData.lastTicketAt.toMillis === 'function'
+        ) {
+          lastTicketMs = Math.max(
+            lastTicketMs,
+            supportData.lastTicketAt.toMillis()
+          );
+        }
+
+        if (lastTicketMs > 0) {
+          const elapsedMs = Date.now() - lastTicketMs;
+          if (elapsedMs < SUPPORT_TICKET_COOLDOWN_MS) {
+            const remainingSeconds = Math.ceil(
+              (SUPPORT_TICKET_COOLDOWN_MS - elapsedMs) / 1000
+            );
+            throw {
+              status: 429,
+              message: 'TICKET_COOLDOWN',
+              remainingSeconds,
+            };
+          }
+        }
+
+        const senderName =
+          String(userData.username || 'Player')
+            .replace(CONTROL_CHARS_REGEX, ' ')
+            .trim()
+            .slice(0, 100) || 'Player';
+        const userEmail =
+          req.userEmail ||
+          String(userData.email || 'Unknown').trim().toLowerCase().slice(0, 120);
+
+        const ticketRef = db.collection('support_tickets').doc();
+        const msgRef = ticketRef.collection('messages').doc();
+        const nowTs = admin.firestore.FieldValue.serverTimestamp();
+
+        t.set(ticketRef, {
+          userId: uid,
+          userEmail,
+          subject: rawSubject,
+          status: 'Open',
+          createdAt: nowTs,
+          updatedAt: nowTs,
+        });
+
+        t.set(msgRef, {
+          senderId: uid,
+          senderName,
+          text: rawMessage,
+          timestamp: nowTs,
+          createdAt: nowTs,
+        });
+
+        t.set(
+          supportActivityRef,
+          {
+            lastTicketAt: nowTs,
+            lastTicketId: ticketRef.id,
+            totalTickets: admin.firestore.FieldValue.increment(1),
+          },
+          { merge: true }
+        );
+
+        return { ticketId: ticketRef.id };
+      });
+
+      return res.status(200).json({ success: true, ...result });
+    } catch (err) {
+      if (err && err.status) {
+        return res.status(err.status).json({
+          success: false,
+          error: err.message,
+          ...(err.remainingSeconds !== undefined
+            ? { remainingSeconds: err.remainingSeconds }
+            : {}),
+          ...(err.activeTicketId ? { activeTicketId: err.activeTicketId } : {}),
+        });
+      }
+      console.error('❌ /api/support/create-ticket Error:', err);
       return res.status(500).json({ success: false, error: 'SERVER_ERROR' });
     }
   }
