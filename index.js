@@ -54,7 +54,6 @@ const MAX_SINGLE_REWARD = 500000;
 const MIN_OFFER_COINS_FOR_CHALLENGE = 100;             // حد أدنى 100 عملة للعرض (500+ قبل منح مكافأة 300)
 const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;         // 24 ساعة للعجلة والبطاقة
 const SUPPORT_TICKET_COOLDOWN_MS = 24 * 60 * 60 * 1000; // مهلة 24 ساعة بين تذاكر الدعم حتى بعد الإغلاق
-const MAX_REFERRALS_PER_DAY = 10;                      // أقصى عدد إحالات يكسب منها صاحب الكود يومياً
 const MAX_REFERRAL_CLAIMS_PER_IP_DAY = 2;              // أقصى عدد استخدام لأكواد الإحالة من نفس الـ IP يومياً
 
 // ثوابت نظام الجواهر وعضوية VIP الذهبي (مفصولة كلياً عن عملات السحب لحماية AdMob)
@@ -2065,7 +2064,7 @@ app.post(
   }
 );
 
-// 🤝 تطبيق كود الإحالة (محمي بـ uid + email + deviceId + IP + حد يومي + منع إحالة نفس الجهاز/الشبكة)
+// 🤝 تطبيق كود الإحالة (محمي بـ uid + email + deviceId + IP + إحالات لا نهائية لصاحب الكود + منع إحالة نفس الجهاز/الشبكة)
 app.post(
   '/api/apply-referral',
   preAuthIpLimiter,
@@ -2156,14 +2155,11 @@ app.post(
           throw { status: 400, message: 'SELF_REFERRAL' };
         }
 
-        // حد يومي لإحالات صاحب الكود
+        // عدّاد إحالات صاحب الكود اليومي (للإحصائيات والمراقبة فقط — لا نهائي بدون حد أقصى)
         const prevRefDailyCount =
           referrerData.referralDailyDate === today
             ? Number(referrerData.referralDailyCount || 0)
             : 0;
-        if (prevRefDailyCount >= MAX_REFERRALS_PER_DAY) {
-          throw { status: 429, message: 'REFERRER_DAILY_LIMIT' };
-        }
 
         const referrerAuditRef = referrerDoc.ref.collection('audit').doc('security');
         const [userAuditDoc, referrerAuditDoc] = await Promise.all([
@@ -2235,6 +2231,7 @@ app.post(
           coins: admin.firestore.FieldValue.increment(50),
           referralDailyDate: today,
           referralDailyCount: prevRefDailyCount + 1,
+          totalReferrals: admin.firestore.FieldValue.increment(1),
           lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
         });
 
