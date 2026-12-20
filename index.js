@@ -7,8 +7,22 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// ترويسات أمان HTTP قياسية
+// فرض HTTPS وترويسات أمان HTTP قياسية (بما فيها HSTS)
 app.use((req, res, next) => {
+  const forwardedProto = String(req.header('x-forwarded-proto') || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  if (forwardedProto && forwardedProto !== 'https') {
+    const host = req.get('host');
+    if (host && (req.method === 'GET' || req.method === 'HEAD')) {
+      return res.redirect(301, `https://${host}${req.originalUrl}`);
+    }
+    return res.status(403).json({ success: false, error: 'HTTPS_REQUIRED' });
+  }
+
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -1136,7 +1150,7 @@ app.get('/delete-account', (req, res) => {
 });
 
 // ==========================================
-// 1. مسارات الـ Postback (UPWALL, AdMantum, Mooffers) مع دعم Chargeback / Reversal
+// 1. مسارات الـ Postback (UPWALL و Mooffers) مع دعم Chargeback / Reversal
 // ==========================================
 function isReversalPostback(req, numericAmount) {
   if (numericAmount < 0) return true;
@@ -1437,51 +1451,6 @@ async function handleUpwallPostback(req, res) {
   }
 }
 
-async function handleAdmantumPostback(req, res) {
-  try {
-    const expectedSecret = (process.env.ADMANTUM_POSTBACK_SECRET || '').trim();
-    const providedSecret = getParam(req, 'secret', 'password');
-
-    if (!isValidSecret(providedSecret, expectedSecret)) {
-      console.warn(`🚫 Unauthorized AdMantum postback attempt from IP: ${req.ip}`);
-      return res.status(403).send('Forbidden');
-    }
-
-    const uid = getNonMacroParam(req, 'uid', 'user_id', 'subId', 'subid');
-    const amount = getNonMacroParam(req, 'amount', 'virtual_currency', 'reward');
-    const offerId = getNonMacroParam(req, 'transaction_id', 'tx_id', 'offer_id', 'of_id');
-    const userOfferIp = getNonMacroParam(req, 'ip', 'ip_address', 'user_ip');
-
-    if (!uid || !amount || !offerId) {
-      return res.status(400).send('Missing required parameters');
-    }
-
-    const reversal = isReversalPostback(req, Number(amount));
-    const result = await processOfferPostback({
-      uid,
-      amount,
-      network: 'AdMantum',
-      offerId,
-      isReversal: reversal,
-      postbackIp: getClientIp(req),
-      userOfferIp,
-    });
-
-    if (!result.ignoredReason) {
-      console.log(
-        result.reversal
-          ? `⚠️ AdMantum CHARGEBACK: User ${uid} deducted ${result.coins} coins.`
-          : `✅ AdMantum: User ${uid} credited with ${result.coins} coins.`
-      );
-    }
-    return res.status(200).send('OK');
-  } catch (error) {
-    console.error('❌ AdMantum Postback Error:', error.message);
-    const code = error.statusCode || 500;
-    return res.status(code).send('ERROR');
-  }
-}
-
 // ==========================================
 // Mooffers S2S Postback (Offers + Surveys | POST JSON & GET | HMAC-SHA256)
 // ==========================================
@@ -1619,10 +1588,6 @@ async function handleMooffersPostback(req, res) {
 app.route('/upwall-postback')
   .get(postbackLimiter, handleUpwallPostback)
   .post(postbackLimiter, handleUpwallPostback);
-
-app.route('/admantum-postback')
-  .get(postbackLimiter, handleAdmantumPostback)
-  .post(postbackLimiter, handleAdmantumPostback);
 
 app.route('/mooffers-postback')
   .get(postbackLimiter, handleMooffersPostback)
