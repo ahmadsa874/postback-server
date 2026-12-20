@@ -99,13 +99,16 @@ const pendingReferrerCredits = new Map();
 let referrerFlushTimer = null;
 let referrerFlushPromise = null;
 
-// جوائز واحتمالات عجلة الحظ (مجموع الأوزان = 10000)
+// جوائز واحتمالات عجلة الحظ (مجموع الأوزان = 100000 | متوسط ~3.47 عملة/لفة)
 const WHEEL_PRIZES = [2, 5, 8, 15, 25, 50, 100, 500];
-const WHEEL_WEIGHTS = [5000, 3500, 1200, 150, 80, 50, 18, 2];
+const WHEEL_WEIGHTS = [68000, 24000, 6200, 1200, 420, 140, 35, 5];
 
-// جوائز واحتمالات بطاقة المسح (مجموع الأوزان = 1000)
-const SCRATCH_PRIZES = [5, 10, 20, 50, 100, 250];
-const SCRATCH_WEIGHTS = [400, 300, 150, 100, 40, 10];
+// جوائز واحتمالات بطاقة المسح (مجموع الأوزان = 100000 | متوسط ~4.04 عملة/مسحة)
+const SCRATCH_PRIZES = [2, 5, 10, 25, 100, 250];
+const SCRATCH_WEIGHTS = [65000, 26000, 7200, 1500, 270, 30];
+
+// سلسلة الدخول اليومي 7 أيام (اليوم 1 = 5 وتزيد +1 يومياً حتى اليوم 7 = 15 • وتعود لليوم 1 عند نسيان يوم)
+const DAILY_STREAK_REWARDS = [5, 6, 7, 8, 9, 10, 15];
 
 // كتالوج الجوائز الرسمي على السيرفر (الأكواد والبطاقات تُسلّم مباشرةً داخل المخزون في التطبيق، وPayPal فقط يتطلب بريداً)
 const REWARDS_CATALOG = Object.freeze({
@@ -656,7 +659,6 @@ function parseClientSecurityPayload(body, ipIntel) {
 
   const serverCountry = ipIntel?.country && ipIntel.country !== 'XX' ? ipIntel.country : '';
 
-  // كشف التعارض بين دولة الـ IP وإشارات الجهاز (الشريحة/المنطقة الزمنية/الدولة المكتشفة)
   const ipCountryConflict = Boolean(
     detectedIpCountry && serverCountry && detectedIpCountry !== serverCountry
   );
@@ -757,12 +759,21 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-function getTodayUtcKey() {
-  const now = new Date();
+function getTodayUtcKey(now = new Date()) {
   const y = now.getUTCFullYear();
   const m = String(now.getUTCMonth() + 1).padStart(2, '0');
   const d = String(now.getUTCDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+function getUtcDateKeys(now = new Date()) {
+  const y = now.getUTCFullYear();
+  const m = now.getUTCMonth();
+  const d = now.getUTCDate();
+  const today = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  const yest = new Date(Date.UTC(y, m, d - 1));
+  const yesterday = `${yest.getUTCFullYear()}-${String(yest.getUTCMonth() + 1).padStart(2, '0')}-${String(yest.getUTCDate()).padStart(2, '0')}`;
+  return { today, yesterday };
 }
 
 function getSecondsUntilUtcMidnight() {
@@ -1489,7 +1500,6 @@ async function handleMooffersPostback(req, res) {
       getNonMacroParam(req, 'is_test').toLowerCase() === 'true' ||
       getNonMacroParam(req, 'traffic_mode').toLowerCase() === 'test';
 
-    // منع إضافة عملات حقيقية عند إرسال Postback تجريبي من لوحة Mooffers
     if (isTest && process.env.ALLOW_MOOFFERS_TEST_CREDITS !== 'true') {
       console.log(`🧪 [TEST] Mooffers test postback verified and ignored for user ${uid || 'unknown'}`);
       return res.status(200).json({ success: true, ignored: 'TEST_MODE' });
@@ -1664,7 +1674,6 @@ app.get(
 // 3. مسارات VIP الذهبي والجواهر + إيقاف عملات AdMob القديمة
 // ==========================================
 
-// إعدادات الفيديو (تعيد 0 عملات سحب وتوجّه للنظام الجديد الخاص بجواهر VIP)
 app.get(
   '/api/ad-config',
   preAuthIpLimiter,
@@ -1699,7 +1708,6 @@ app.get(
   }
 );
 
-// إيقاف مسار إعلانات العملات القديم نهائياً لحماية حساب AdMob من مخالفات السياسة
 app.post(
   '/api/claim-ad',
   preAuthIpLimiter,
@@ -1717,7 +1725,6 @@ app.post(
   }
 );
 
-// 💎 إضافة جواهر VIP من إعلان فيديو مكتمل (5 جواهر • حد 15 يومياً • انتظار 3 دقائق • بدون عملات سحب)
 app.post(
   '/api/vip/claim-gem-ad',
   preAuthIpLimiter,
@@ -1843,7 +1850,6 @@ app.post(
   }
 );
 
-// 👑 تفعيل عضوية VIP الذهبي مقابل 5,000 جوهرة داخل Transaction ذرية
 app.post(
   '/api/vip/unlock',
   preAuthIpLimiter,
@@ -2107,7 +2113,7 @@ app.post(
   }
 );
 
-// 🏆 تحديات الألعاب (الدخول اليومي + إتمام 5 عروض)
+// 🏆 تحديات الألعاب (سلسلة الدخول اليومي 7 أيام: 5,6,7,8,9,10,15 + إتمام 5 عروض)
 app.post(
   '/api/claim-challenge',
   preAuthIpLimiter,
@@ -2126,7 +2132,7 @@ app.post(
       }
 
       const type = String(body.type || '').trim();
-      const today = getTodayUtcKey();
+      const { today, yesterday } = getUtcDateKeys();
 
       if (!['daily_login', 'five_offers'].includes(type)) {
         return res.status(400).json({ success: false, error: 'INVALID_CHALLENGE' });
@@ -2145,14 +2151,27 @@ app.post(
         const chData = chDoc.exists ? (chDoc.data() || {}) : {};
 
         let reward = 0;
+        let newStreak = null;
         const updates = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
 
         if (type === 'daily_login') {
-          if (chData.last_login_date === today) {
+          const lastLoginDate = String(chData.last_login_date || '').trim();
+          const prevStreak = Number(chData.login_streak) || 0;
+
+          if (lastLoginDate === today) {
             throw { status: 400, message: 'ALREADY_CLAIMED' };
           }
-          reward = 5;
+
+          if (lastLoginDate === yesterday && prevStreak >= 1 && prevStreak < 7) {
+            newStreak = prevStreak + 1;
+          } else {
+            // أول دخول، أو إكمال اليوم 7 بالأمس، أو نسيان يوم واحد فأكثر -> العودة لليوم 1 (+5)
+            newStreak = 1;
+          }
+
+          reward = DAILY_STREAK_REWARDS[newStreak - 1];
           updates.last_login_date = today;
+          updates.login_streak = newStreak;
         } else if (type === 'five_offers') {
           if (chData.five_offers_claimed === true) {
             throw { status: 400, message: 'ALREADY_CLAIMED' };
@@ -2189,10 +2208,16 @@ app.post(
           amount: reward,
           source: 'GamingChallenge',
           ip: ipIntel.ip,
-          meta: { country: ipIntel.country },
+          meta: {
+            country: ipIntel.country,
+            ...(newStreak !== null ? { streak: newStreak, date: today } : {}),
+          },
         });
 
-        return { reward };
+        return {
+          reward,
+          ...(newStreak !== null ? { streak: newStreak, lastLoginDate: today } : {}),
+        };
       });
 
       return res.status(200).json({ success: true, ...result });
@@ -2229,7 +2254,6 @@ app.post(
         return res.status(400).json({ success: false, error: 'INVALID_CODE' });
       }
 
-      // 1) جلب بيانات صاحب الكود من الكاش السريع (خارج الـ Transaction لمنع أي تصادم أو بطء)
       const referrerInfo = await resolveReferrerByCode(inputCode);
       if (!referrerInfo) {
         return res.status(404).json({ success: false, error: 'CODE_NOT_FOUND' });
@@ -2257,7 +2281,6 @@ app.post(
         ? db.collection('referral_claims').doc(`ip_${sha256(validIp)}_${today}`)
         : null;
 
-      // 2) Transaction خاصة بالمستخدم الجديد فقط (صفر تصادم على مستند صاحب الكود مهما زاد عدد المستخدمين)
       await db.runTransaction(async (t) => {
         const userDoc = await t.get(userRef);
         if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
@@ -2273,7 +2296,6 @@ app.post(
           throw { status: 400, message: 'INVALID_DEVICE' };
         }
 
-        // منع إحالة نفس الجهاز الخاص بصاحب الكود
         if (referrerInfo.deviceId && referrerInfo.deviceId === effectiveDeviceId) {
           throw { status: 400, message: 'SELF_REFERRAL' };
         }
@@ -2361,7 +2383,6 @@ app.post(
         });
       });
 
-      // 3) إضافة مكافأة صاحب الكود (+50 عملة) عبر نظام التجميع الذكي بدون أي تصادم
       queueReferrerReward({
         referrerUid: referrerInfo.uid,
         code: inputCode,
@@ -2420,7 +2441,6 @@ app.post(
         normalizedAccountKey = accountInfo;
       }
 
-      // فحص الحساب المشترك فقط لـ PayPal (حتى لا يُعطى إنذار كاذب لأكواد المخزون)
       const sharedAccountUsers = [];
       if (reward.requiresEmail && normalizedAccountKey) {
         try {
@@ -2458,7 +2478,6 @@ app.post(
       const reqRef = db.collection('redemption_requests').doc(requestId);
       const redemptionAuditRef = db.collection('redemption_audits').doc(requestId);
 
-      // فحص تعدد الحسابات على نفس deviceId (سواء المخزّن أو القادم مع الطلب)
       let sameDeviceUsersCount = 1;
       try {
         const preUserDoc = await userRef.get();
@@ -2671,7 +2690,6 @@ app.post(
         const seenIds = new Set();
         let latestTicketCreatedMs = 0;
 
-        // 1) منع فتح تذكرة جديدة طالما توجد تذكرة غير مغلقة
         for (const doc of ticketsSnap.docs) {
           seenIds.add(doc.id);
           const data = doc.data() || {};
@@ -2707,7 +2725,6 @@ app.post(
           }
         }
 
-        // 2) فرض مهلة 24 ساعة منذ آخر تذكرة أُنشئت (حتى لو أغلقها المستخدم فوراً)
         let lastTicketMs = latestTicketCreatedMs;
         if (
           supportData.lastTicketAt &&
