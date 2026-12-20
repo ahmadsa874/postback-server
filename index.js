@@ -54,7 +54,7 @@ const MAX_SINGLE_REWARD = 500000;
 const MIN_OFFER_COINS_FOR_CHALLENGE = 100;             // حد أدنى 100 عملة للعرض (500+ قبل منح مكافأة 300)
 const DAILY_COOLDOWN_MS = 24 * 60 * 60 * 1000;         // 24 ساعة للعجلة والبطاقة
 const SUPPORT_TICKET_COOLDOWN_MS = 24 * 60 * 60 * 1000; // مهلة 24 ساعة بين تذاكر الدعم حتى بعد الإغلاق
-const MAX_REFERRAL_CLAIMS_PER_IP_DAY = 2;              // أقصى عدد استخدام لأكواد الإحالة من نفس الـ IP يومياً
+const MAX_REFERRAL_CLAIMS_PER_IP_DAY = 10;             // متوازن لشبكات 4G المشتركة (CGNAT) مع بقاء حماية deviceId والإيميل
 
 // ثوابت نظام الجواهر وعضوية VIP الذهبي (مفصولة كلياً عن عملات السحب لحماية AdMob)
 const VIP_GEMS_PER_AD = 5;
@@ -75,6 +75,15 @@ const ipIntelCache = new Map();
 const IP_INTEL_CACHE_MAX = 5000;
 const IP_INTEL_TTL_MS = 60 * 60 * 1000;                // ساعة واحدة للنتائج الناجحة
 const IP_INTEL_NEG_TTL_MS = 10 * 60 * 1000;            // 10 دقائق عند فشل الاستعلام الخارجي
+
+// كاش أكواد الإحالة ونظام التجميع الذكي لمكافآت صاحب الكود (يتحمّل آلاف/ملايين الإحالات بدون تصادم Firestore)
+const referralCodeCache = new Map();
+const REFERRAL_CODE_CACHE_MAX = 2000;
+const REFERRAL_CODE_CACHE_TTL_MS = 2 * 60 * 1000;      // دقيقتان
+
+const pendingReferrerCredits = new Map();
+let referrerFlushTimer = null;
+let referrerFlushPromise = null;
 
 // جوائز واحتمالات عجلة الحظ (مجموع الأوزان = 10000)
 const WHEEL_PRIZES = [2, 5, 8, 15, 25, 50, 100, 500];
@@ -116,7 +125,7 @@ const postbackLimiter = rateLimit({
 
 const preAuthIpLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 120,
+  max: 180,
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, error: 'TOO_MANY_REQUESTS' },
@@ -276,6 +285,174 @@ function setCachedIpIntel(ip, intel, ttlMs) {
     if (oldestKey !== undefined) ipIntelCache.delete(oldestKey);
   }
   ipIntelCache.set(ip, { intel, expiresAt: Date.now() + ttlMs });
+}
+
+// البحث عن صاحب كود الإحالة مع كاش سريع (يمنع مليون استعلام مكرر ويمنع قفل المستند أثناء التزاحم)
+async function resolveReferrerByCode(inputCode) {
+  const cached = referralCodeCache.get(inputCode);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.info;
+  }
+
+  const refSnap = await db
+    .collection('users')
+    .where('referralCode', '==', inputCode)
+    .limit(1)
+    .get();
+
+  if (refSnap.empty) return null;
+
+  const referrerDoc = refSnap.docs[0];
+  const referrerData = referrerDoc.data() || {};
+  let lastIp = '';
+  try {
+    const auditSnap = await referrerDoc.ref.collection('audit').doc('security').get();
+    if (auditSnap.exists) {
+      lastIp = String(auditSnap.data()?.lastIp || '');
+    }
+  } catch (_) {}
+
+  const info = {
+    uid: referrerDoc.id,
+    isBanned: referrerData.isBanned === true,
+    deviceId: sanitizeDeviceId(referrerData.deviceId),
+    lastIp,
+  };
+
+  if (referralCodeCache.size >= REFERRAL_CODE_CACHE_MAX) {
+    const oldestKey = referralCodeCache.keys().next().value;
+    if (oldestKey !== undefined) referralCodeCache.delete(oldestKey);
+  }
+  referralCodeCache.set(inputCode, {
+    info,
+    expiresAt: Date.now() + REFERRAL_CODE_CACHE_TTL_MS,
+  });
+
+  return info;
+}
+
+// تجميع مكافآت صاحب الكود (+50 لكل إحالة) في دفعات كل 1.5 ثانية لمنع تصادم Firestore تماماً
+function queueReferrerReward({ referrerUid, code, referredUid, ip }) {
+  const existing = pendingReferrerCredits.get(referrerUid);
+  if (existing) {
+    existing.count += 1;
+    existing.coins += 50;
+    if (existing.sampleUids.length < 10) {
+      existing.sampleUids.push(referredUid);
+    }
+    existing.lastIp = ip || existing.lastIp;
+  } else {
+    pendingReferrerCredits.set(referrerUid, {
+      count: 1,
+      coins: 50,
+      code,
+      sampleUids: [referredUid],
+      lastIp: ip || 'server',
+    });
+  }
+
+  if (!referrerFlushTimer) {
+    referrerFlushTimer = setTimeout(() => {
+      referrerFlushTimer = null;
+      flushReferrerRewards().catch((err) => {
+        console.error('❌ Referrer batch flush error:', err.message);
+      });
+    }, 1500);
+  }
+}
+
+async function flushReferrerRewards() {
+  if (referrerFlushTimer) {
+    clearTimeout(referrerFlushTimer);
+    referrerFlushTimer = null;
+  }
+  if (referrerFlushPromise) {
+    await referrerFlushPromise;
+  }
+  if (pendingReferrerCredits.size === 0) return;
+
+  const entries = Array.from(pendingReferrerCredits.entries());
+  pendingReferrerCredits.clear();
+
+  referrerFlushPromise = (async () => {
+    let needsRetry = false;
+
+    for (const [referrerUid, item] of entries) {
+      try {
+        const referrerRef = db.collection('users').doc(referrerUid);
+        const referrerAuditRef = referrerRef.collection('audit').doc('security');
+        const ledgerRef = referrerRef.collection('ledger').doc();
+        const batch = db.batch();
+
+        batch.update(referrerRef, {
+          coins: admin.firestore.FieldValue.increment(item.coins),
+          totalReferrals: admin.firestore.FieldValue.increment(item.count),
+          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        batch.set(
+          referrerAuditRef,
+          {
+            earnedBreakdown: {
+              referral: admin.firestore.FieldValue.increment(item.coins),
+            },
+            totalEarned: admin.firestore.FieldValue.increment(item.coins),
+            updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        batch.set(ledgerRef, {
+          type: 'referral_reward',
+          amount: item.coins,
+          source: 'Referral',
+          ip: item.lastIp || 'server',
+          createdAt: admin.firestore.FieldValue.serverTimestamp(),
+          meta: {
+            count: item.count,
+            code: item.code,
+            sampleReferredUids: item.sampleUids,
+          },
+        });
+
+        await batch.commit();
+      } catch (err) {
+        if (err && err.code === 5) {
+          console.warn(`⚠️ Skipped referral credit for deleted referrer ${referrerUid}`);
+          continue;
+        }
+        console.error(`⚠️ Retrying referrer credit for ${referrerUid}:`, err.message);
+        const cur = pendingReferrerCredits.get(referrerUid);
+        if (cur) {
+          cur.count += item.count;
+          cur.coins += item.coins;
+        } else {
+          pendingReferrerCredits.set(referrerUid, item);
+        }
+        needsRetry = true;
+      }
+    }
+
+    if (needsRetry && !referrerFlushTimer) {
+      referrerFlushTimer = setTimeout(() => {
+        referrerFlushTimer = null;
+        flushReferrerRewards().catch(() => {});
+      }, 3000);
+    }
+  })();
+
+  try {
+    await referrerFlushPromise;
+  } finally {
+    referrerFlushPromise = null;
+  }
+
+  if (pendingReferrerCredits.size > 0 && !referrerFlushTimer) {
+    referrerFlushTimer = setTimeout(() => {
+      referrerFlushTimer = null;
+      flushReferrerRewards().catch(() => {});
+    }, 1500);
+  }
 }
 
 async function fetchJsonWithTimeout(url, timeoutMs = 2500) {
@@ -2064,7 +2241,7 @@ app.post(
   }
 );
 
-// 🤝 تطبيق كود الإحالة (محمي بـ uid + email + deviceId + IP + إحالات لا نهائية لصاحب الكود + منع إحالة نفس الجهاز/الشبكة)
+// 🤝 تطبيق كود الإحالة (محمي بـ uid + email + deviceId + IP + إحالات لا نهائية بدون تصادم حتى مع ملايين الاستخدامات)
 app.post(
   '/api/apply-referral',
   preAuthIpLimiter,
@@ -2087,6 +2264,23 @@ app.post(
         return res.status(400).json({ success: false, error: 'INVALID_CODE' });
       }
 
+      // 1) جلب بيانات صاحب الكود من الكاش السريع (خارج الـ Transaction لمنع أي تصادم أو بطء)
+      const referrerInfo = await resolveReferrerByCode(inputCode);
+      if (!referrerInfo) {
+        return res.status(404).json({ success: false, error: 'CODE_NOT_FOUND' });
+      }
+      if (referrerInfo.uid === uid) {
+        return res.status(400).json({ success: false, error: 'SELF_REFERRAL' });
+      }
+      if (referrerInfo.isBanned) {
+        return res.status(400).json({ success: false, error: 'INVALID_CODE' });
+      }
+
+      const validIp = ipIntel.ip && ipIntel.ip !== 'unknown' ? ipIntel.ip : '';
+      if (validIp && referrerInfo.lastIp && referrerInfo.lastIp === validIp) {
+        return res.status(400).json({ success: false, error: 'SELF_REFERRAL' });
+      }
+
       const today = getTodayUtcKey();
       const userRef = db.collection('users').doc(uid);
       const userAuditRef = userRef.collection('audit').doc('security');
@@ -2094,11 +2288,11 @@ app.post(
       const emailClaimRef = req.userEmail
         ? db.collection('referral_claims').doc(`email_${sha256(req.userEmail)}`)
         : null;
-      const validIp = ipIntel.ip && ipIntel.ip !== 'unknown' ? ipIntel.ip : '';
       const ipDailyClaimRef = validIp
         ? db.collection('referral_claims').doc(`ip_${sha256(validIp)}_${today}`)
         : null;
 
+      // 2) Transaction خاصة بالمستخدم الجديد فقط (صفر تصادم على مستند صاحب الكود مهما زاد عدد المستخدمين)
       await db.runTransaction(async (t) => {
         const userDoc = await t.get(userRef);
         if (!userDoc.exists) throw { status: 404, message: 'USER_NOT_FOUND' };
@@ -2114,65 +2308,34 @@ app.post(
           throw { status: 400, message: 'INVALID_DEVICE' };
         }
 
+        // منع إحالة نفس الجهاز الخاص بصاحب الكود
+        if (referrerInfo.deviceId && referrerInfo.deviceId === effectiveDeviceId) {
+          throw { status: 400, message: 'SELF_REFERRAL' };
+        }
+
         const deviceClaimRef = db
           .collection('referral_claims')
           .doc(`dev_${sha256(effectiveDeviceId)}`);
 
-        const uidClaimDoc = await t.get(uidClaimRef);
+        const [uidClaimDoc, emailClaimDoc, deviceClaimDoc, ipClaimDoc, userAuditDoc] =
+          await Promise.all([
+            t.get(uidClaimRef),
+            emailClaimRef ? t.get(emailClaimRef) : Promise.resolve(null),
+            t.get(deviceClaimRef),
+            ipDailyClaimRef ? t.get(ipDailyClaimRef) : Promise.resolve(null),
+            t.get(userAuditRef),
+          ]);
+
         if (uidClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
-
-        if (emailClaimRef) {
-          const emailClaimDoc = await t.get(emailClaimRef);
-          if (emailClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
-        }
-
-        const deviceClaimDoc = await t.get(deviceClaimRef);
+        if (emailClaimDoc && emailClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
         if (deviceClaimDoc.exists) throw { status: 400, message: 'ALREADY_USED' };
 
         let prevIpDayCount = 0;
-        if (ipDailyClaimRef) {
-          const ipClaimDoc = await t.get(ipDailyClaimRef);
-          if (ipClaimDoc.exists) {
-            prevIpDayCount = Number(ipClaimDoc.data()?.count || 0);
-            if (prevIpDayCount >= MAX_REFERRAL_CLAIMS_PER_IP_DAY) {
-              throw { status: 429, message: 'IP_REFERRAL_LIMIT' };
-            }
+        if (ipClaimDoc && ipClaimDoc.exists) {
+          prevIpDayCount = Number(ipClaimDoc.data()?.count || 0);
+          if (prevIpDayCount >= MAX_REFERRAL_CLAIMS_PER_IP_DAY) {
+            throw { status: 429, message: 'IP_REFERRAL_LIMIT' };
           }
-        }
-
-        const refQuery = db.collection('users').where('referralCode', '==', inputCode).limit(1);
-        const refSnap = await t.get(refQuery);
-        if (refSnap.empty) throw { status: 404, message: 'CODE_NOT_FOUND' };
-
-        const referrerDoc = refSnap.docs[0];
-        const referrerData = referrerDoc.data() || {};
-        if (referrerDoc.id === uid) throw { status: 400, message: 'SELF_REFERRAL' };
-        if (referrerData.isBanned === true) throw { status: 400, message: 'INVALID_CODE' };
-
-        // منع إحالة نفس الجهاز الخاص بصاحب الكود
-        const referrerDeviceId = sanitizeDeviceId(referrerData.deviceId);
-        if (referrerDeviceId && referrerDeviceId === effectiveDeviceId) {
-          throw { status: 400, message: 'SELF_REFERRAL' };
-        }
-
-        // عدّاد إحالات صاحب الكود اليومي (للإحصائيات والمراقبة فقط — لا نهائي بدون حد أقصى)
-        const prevRefDailyCount =
-          referrerData.referralDailyDate === today
-            ? Number(referrerData.referralDailyCount || 0)
-            : 0;
-
-        const referrerAuditRef = referrerDoc.ref.collection('audit').doc('security');
-        const [userAuditDoc, referrerAuditDoc] = await Promise.all([
-          t.get(userAuditRef),
-          t.get(referrerAuditRef),
-        ]);
-
-        // منع إحالة نفس عنوان الـ IP الخاص بصاحب الكود
-        const referrerLastIp = referrerAuditDoc.exists
-          ? String(referrerAuditDoc.data()?.lastIp || '')
-          : '';
-        if (validIp && referrerLastIp && referrerLastIp === validIp) {
-          throw { status: 400, message: 'SELF_REFERRAL' };
         }
 
         const extraFlags = [...security.flags];
@@ -2191,14 +2354,10 @@ app.post(
             securitySnapshot: security.snapshot,
           }
         );
-        const referrerAuditResult = buildAuditUpdate(
-          referrerAuditDoc.exists ? referrerAuditDoc.data() : {},
-          { sourceKey: 'referral', earnedCoins: 50, ip: null }
-        );
 
         const claimMeta = {
           uid,
-          referrerUid: referrerDoc.id,
+          referrerUid: referrerInfo.uid,
           code: inputCode,
           ip: ipIntel.ip,
           country: ipIntel.country,
@@ -2226,32 +2385,23 @@ app.post(
         }
 
         t.update(userRef, userUpdate);
-
-        t.update(referrerDoc.ref, {
-          coins: admin.firestore.FieldValue.increment(50),
-          referralDailyDate: today,
-          referralDailyCount: prevRefDailyCount + 1,
-          totalReferrals: admin.firestore.FieldValue.increment(1),
-          lastUpdate: admin.firestore.FieldValue.serverTimestamp(),
-        });
-
         t.set(userAuditRef, userAuditResult.update, { merge: true });
-        t.set(referrerAuditRef, referrerAuditResult.update, { merge: true });
 
         writeLedgerEntry(t, userRef, {
           type: 'referral_bonus',
           amount: 100,
           source: 'Referral',
           ip: ipIntel.ip,
-          meta: { referrerUid: referrerDoc.id, code: inputCode, country: ipIntel.country },
+          meta: { referrerUid: referrerInfo.uid, code: inputCode, country: ipIntel.country },
         });
-        writeLedgerEntry(t, referrerDoc.ref, {
-          type: 'referral_reward',
-          amount: 50,
-          source: 'Referral',
-          ip: ipIntel.ip,
-          meta: { referredUid: uid, code: inputCode },
-        });
+      });
+
+      // 3) إضافة مكافأة صاحب الكود (+50 عملة) عبر نظام التجميع الذكي بدون أي تصادم
+      queueReferrerReward({
+        referrerUid: referrerInfo.uid,
+        code: inputCode,
+        referredUid: uid,
+        ip: ipIntel.ip,
       });
 
       return res.status(200).json({ success: true, reward: 100 });
@@ -2743,10 +2893,15 @@ const server = app.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
 });
 
-// إغلاق نظيف للسيرفر حتى لا تنقطع معاملات Postback أو السحب أثناء إعادة النشر على Render
+// إغلاق نظيف للسيرفر مع تفريغ أي مكافآت إحالة معلّقة قبل الإيقاف حتى لا تضيع أي عملة
 function gracefulShutdown(signal) {
   console.log(`🛑 Received ${signal}, closing HTTP server gracefully...`);
-  server.close(() => {
+  server.close(async () => {
+    try {
+      await flushReferrerRewards();
+    } catch (err) {
+      console.error('⚠️ Shutdown referrer flush warning:', err.message);
+    }
     console.log('✅ HTTP server closed cleanly.');
     process.exit(0);
   });
